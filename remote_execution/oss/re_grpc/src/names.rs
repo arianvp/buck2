@@ -143,6 +143,11 @@ impl BlobNames {
         })
     }
 
+    /// The function `digest` was computed with, if its hash has the length of one of the build's.
+    pub(crate) fn digest_function_of(&self, digest: &TDigest) -> Option<DigestFunction> {
+        self.digest_functions.of(digest)
+    }
+
     /// Whether the CAS may hold the blob of `digest`: it does not say that it lacks the function.
     pub(crate) fn cas_may_hold(&self, digest: &TDigest) -> bool {
         let function = self.digest_functions.of(digest);
