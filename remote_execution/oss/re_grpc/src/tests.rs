@@ -467,7 +467,8 @@ async fn test_a_cache_takes_the_blobs_of_a_function_that_it_lists() -> anyhow::R
     upload(&client, &[(b"a", &sha256)]).await?;
     assert_eq!(download(&client, &[&sha256]).await?, [b"a"]);
     // A call about blobs of both functions may be for unrelated actions. The cache is asked
-    // about those it may hold, and does not hold the others.
+    // about those it may hold, and does not hold the others. The blob that was just uploaded
+    // is known to be there.
     let other = digest_of(functions[1], b"b");
     let absent = HashSet::from([sha1.clone(), other.clone()]);
     assert_eq!(missing(&client, &[&sha1, &sha256, &other]).await?, absent);
@@ -477,7 +478,7 @@ async fn test_a_cache_takes_the_blobs_of_a_function_that_it_lists() -> anyhow::R
         .flat_map(|r| &r.blob_digests)
         .map(|d| d.hash.len())
         .collect();
-    assert_eq!(asked, [64, 64]);
+    assert_eq!(asked, [64]);
     let error = refused(upload(&client, &[(b"a", &sha1)]).await, &address);
     assert!(error.contains("digest function `SHA1`"), "{error}");
     refused(download(&client, &[&sha256, &sha1]).await, &address);
