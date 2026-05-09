@@ -738,6 +738,8 @@ pub struct RERuntimeOpts {
     find_missing_blobs_batch_size: usize,
     /// Whether to request zstd-compressed `BatchReadBlobs` responses (server supports zstd).
     batch_read_zstd: bool,
+    /// Whether to chunk large remote-cache blobs using FastCDC 2020 and SpliceBlob.
+    remote_cache_chunking: bool,
     /// Minimum blob size for remote cache compression.
     remote_cache_compression_threshold: usize,
     /// Number of retries to apply for transient gRPC errors.
@@ -897,9 +899,146 @@ struct FastCdc2020Config {
     seed: u32,
 }
 
+#[derive(Debug)]
+struct LocalChunkCache {
+    root: PathBuf,
+}
+
+impl LocalChunkCache {
+    fn new(root: PathBuf) -> Self {
+        Self { root }
+    }
+
+    fn path_for(&self, digest: &TDigest) -> Option<PathBuf> {
+        if digest.size_in_bytes < 0 || digest.hash.is_empty() {
+            return None;
+        }
+        if !digest.hash.bytes().all(|b| b.is_ascii_hexdigit()) {
+            return None;
+        }
+
+        let hash = digest.hash.to_ascii_lowercase();
+        let prefix_len = hash.len().min(2);
+        let prefix = &hash[..prefix_len];
+        Some(
+            self.root
+                .join(hash.len().to_string())
+                .join(prefix)
+                .join(format!("{}-{}", hash, digest.size_in_bytes)),
+        )
+    }
+
+    async fn read(
+        &self,
+        digest: &TDigest,
+        selected_digest_function: Option<digest_function::Value>,
+    ) -> anyhow::Result<Option<Vec<u8>>> {
+        let Some(path) = self.path_for(digest) else {
+            return Ok(None);
+        };
+
+        match tokio::fs::read(&path).await {
+            Ok(blob) => match validate_downloaded_blob(digest, &blob, selected_digest_function) {
+                Ok(()) => Ok(Some(blob)),
+                Err(error) => {
+                    tracing::debug!(
+                        path = %path.display(),
+                        digest = %digest,
+                        %error,
+                        "Ignoring corrupt local FastCDC chunk cache entry"
+                    );
+                    let _unused = tokio::fs::remove_file(&path).await;
+                    Ok(None)
+                }
+            },
+            Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(None),
+            Err(error) => {
+                tracing::debug!(
+                    path = %path.display(),
+                    digest = %digest,
+                    %error,
+                    "Failed to read local FastCDC chunk cache entry"
+                );
+                Ok(None)
+            }
+        }
+    }
+
+    async fn write(
+        &self,
+        digest: &TDigest,
+        blob: &[u8],
+        selected_digest_function: Option<digest_function::Value>,
+    ) {
+        let Some(path) = self.path_for(digest) else {
+            return;
+        };
+        if let Err(error) = validate_downloaded_blob(digest, blob, selected_digest_function) {
+            tracing::debug!(
+                path = %path.display(),
+                digest = %digest,
+                %error,
+                "Skipping invalid local FastCDC chunk cache write"
+            );
+            return;
+        }
+
+        let Some(parent) = path.parent() else {
+            return;
+        };
+        if let Err(error) = tokio::fs::create_dir_all(parent).await {
+            tracing::debug!(
+                path = %parent.display(),
+                digest = %digest,
+                %error,
+                "Failed to create local FastCDC chunk cache directory"
+            );
+            return;
+        }
+
+        let tmp_path = parent.join(format!(".{}.tmp", Uuid::new_v4()));
+        if let Err(error) = tokio::fs::write(&tmp_path, blob).await {
+            tracing::debug!(
+                path = %tmp_path.display(),
+                digest = %digest,
+                %error,
+                "Failed to write local FastCDC chunk cache entry"
+            );
+            let _unused = tokio::fs::remove_file(&tmp_path).await;
+            return;
+        }
+
+        if let Err(error) = tokio::fs::rename(&tmp_path, &path).await {
+            tracing::debug!(
+                path = %path.display(),
+                digest = %digest,
+                %error,
+                "Failed to commit local FastCDC chunk cache entry"
+            );
+            let _unused = tokio::fs::remove_file(&tmp_path).await;
+        }
+    }
+}
+
 impl FastCdc2020Config {
+    fn min_chunk_size_bytes(&self) -> u64 {
+        self.avg_chunk_size_bytes / 4
+    }
+
+    fn max_chunk_size_bytes(&self) -> u64 {
+        self.avg_chunk_size_bytes * 4
+    }
+
+    fn chunking_threshold_bytes(&self) -> u64 {
+        self.max_chunk_size_bytes()
+    }
+
     fn chunking_function(&self) -> TChunkingFunction {
         TChunkingFunction::FastCdc2020
+    }
+
+    fn normalization_level(&self) -> fastcdc::v2020::Normalization {
+        fastcdc::v2020::Normalization::Level2
     }
 }
 
@@ -949,6 +1088,119 @@ fn validate_chunking_function_supported(
             "RepMaxCDC chunking is not supported by this client"
         )),
     }
+}
+
+fn validate_remote_cache_chunking_enabled(
+    remote_cache_chunking: bool,
+    capabilities: &RECapabilities,
+) -> anyhow::Result<()> {
+    if !remote_cache_chunking {
+        return Ok(());
+    }
+
+    validate_blob_split_supported(capabilities.blob_split_supported)?;
+    validate_blob_splice_supported(capabilities.blob_splice_supported)?;
+    anyhow::ensure!(
+        capabilities.fast_cdc_2020.is_some(),
+        "`remote_cache_chunking` requires FastCDC 2020 parameters from the remote server"
+    );
+
+    Ok(())
+}
+
+fn digest_blob(data: &[u8], digest_function: digest_function::Value) -> anyhow::Result<TDigest> {
+    let hash = match digest_function {
+        digest_function::Value::Sha1 => hex::encode(Sha1::digest(data)),
+        digest_function::Value::Sha256 => hex::encode(Sha256::digest(data)),
+        digest_function::Value::Blake3 => blake3::hash(data).to_hex().to_string(),
+        _ => {
+            anyhow::bail!(
+                "Digest function {digest_function:?} is not supported for FastCDC chunk digests"
+            )
+        }
+    };
+
+    Ok(TDigest {
+        hash,
+        size_in_bytes: i64::try_from(data.len()).context("Blob is too large to digest")?,
+        ..Default::default()
+    })
+}
+
+fn chunk_inlined_blob_fast_cdc_2020(
+    blob: &InlinedBlobWithDigest,
+    config: &FastCdc2020Config,
+    digest_function: digest_function::Value,
+) -> anyhow::Result<Vec<InlinedBlobWithDigest>> {
+    let min_size = usize::try_from(config.min_chunk_size_bytes())
+        .context("FastCDC minimum chunk size does not fit usize")?;
+    let avg_size = usize::try_from(config.avg_chunk_size_bytes)
+        .context("FastCDC average chunk size does not fit usize")?;
+    let max_size = usize::try_from(config.max_chunk_size_bytes())
+        .context("FastCDC maximum chunk size does not fit usize")?;
+
+    let chunker = fastcdc::v2020::FastCDC::with_level_and_seed(
+        &blob.blob,
+        min_size,
+        avg_size,
+        max_size,
+        config.normalization_level(),
+        u64::from(config.seed),
+    );
+
+    let mut chunks = Vec::new();
+    for chunk in chunker {
+        let end = chunk
+            .offset
+            .checked_add(chunk.length)
+            .context("FastCDC chunk range overflowed")?;
+        let data = blob
+            .blob
+            .get(chunk.offset..end)
+            .context("FastCDC chunk range was outside the blob")?
+            .to_vec();
+        chunks.push(InlinedBlobWithDigest {
+            digest: digest_blob(&data, digest_function)?,
+            blob: data,
+            ..Default::default()
+        });
+    }
+
+    Ok(chunks)
+}
+
+fn chunk_file_fast_cdc_2020(
+    path: &str,
+    config: &FastCdc2020Config,
+    digest_function: digest_function::Value,
+) -> anyhow::Result<Vec<InlinedBlobWithDigest>> {
+    let min_size = usize::try_from(config.min_chunk_size_bytes())
+        .context("FastCDC minimum chunk size does not fit usize")?;
+    let avg_size = usize::try_from(config.avg_chunk_size_bytes)
+        .context("FastCDC average chunk size does not fit usize")?;
+    let max_size = usize::try_from(config.max_chunk_size_bytes())
+        .context("FastCDC maximum chunk size does not fit usize")?;
+    let file = std::fs::File::open(path).with_context(|| format!("Opening `{path}` failed"))?;
+    let chunker = fastcdc::v2020::StreamCDC::with_level_and_seed(
+        file,
+        min_size,
+        avg_size,
+        max_size,
+        config.normalization_level(),
+        u64::from(config.seed),
+    );
+
+    let mut chunks = Vec::new();
+    for chunk in chunker {
+        let chunk = chunk.with_context(|| format!("Reading FastCDC chunk from `{path}` failed"))?;
+        chunks.push(InlinedBlobWithDigest {
+            digest: digest_blob(&chunk.data, digest_function)?,
+            blob: chunk.data,
+            ..Default::default()
+        });
+    }
+
+    Ok(chunks)
 }
 
 fn chunking_function_to_grpc(chunking_function: TChunkingFunction) -> i32 {
@@ -1151,6 +1403,20 @@ impl REClientBuilder {
             (capabilities, Servers::default())
         };
         let names = names.with_servers(servers);
+        validate_remote_cache_chunking_enabled(opts.remote_cache_chunking, &capabilities)?;
+        let local_chunk_cache = opts
+            .remote_cache_chunk_cache_dir
+            .as_deref()
+            .map(|path| {
+                let path =
+                    substitute_env_vars(path).context("Invalid `remote_cache_chunk_cache_dir`")?;
+                anyhow::ensure!(
+                    !path.is_empty(),
+                    "`remote_cache_chunk_cache_dir` must not be empty"
+                );
+                Ok(LocalChunkCache::new(PathBuf::from(path)))
+            })
+            .transpose()?;
 
         let max_decoding_msg_size = opts
             .max_decoding_message_size
@@ -1188,6 +1454,9 @@ impl REClientBuilder {
             fast_cdc_2020_seed = ?capabilities.fast_cdc_2020
                 .as_ref()
                 .map(|config| config.seed),
+            local_fast_cdc_chunk_cache_dir = ?local_chunk_cache
+                .as_ref()
+                .map(|cache| cache.root.display().to_string()),
             "RE server capabilities"
         );
 
@@ -1231,6 +1500,7 @@ impl REClientBuilder {
                 batch_read_zstd: capabilities
                     .supported_compressors
                     .contains(&Compressor::Zstd),
+                remote_cache_chunking: opts.remote_cache_chunking,
                 remote_cache_compression_threshold,
                 retries,
                 retry_max_delay_ms,
@@ -1242,6 +1512,7 @@ impl REClientBuilder {
             names,
             bystream_compressor,
             batch_update_compressor,
+            local_chunk_cache,
         ))
     }
 
@@ -1776,6 +2047,7 @@ pub struct REClient {
     find_missing_cache: Mutex<FindMissingCache>,
     bystream_compressor: Option<Compressor>,
     batch_update_compressor: Option<Compressor>,
+    local_chunk_cache: Option<LocalChunkCache>,
     active_uploads: ActiveTransferRegistry<()>,
     active_downloads: ActiveTransferRegistry<ActiveDownloadResult>,
 }
@@ -2378,6 +2650,7 @@ impl REClient {
         names: BlobNames,
         bystream_compressor: Option<Compressor>,
         batch_update_compressor: Option<Compressor>,
+        local_chunk_cache: Option<LocalChunkCache>,
     ) -> Self {
         let cas_ttl_secs = runtime_opts.cas_ttl_secs;
         REClient {
@@ -2392,6 +2665,7 @@ impl REClient {
             }),
             bystream_compressor,
             batch_update_compressor,
+            local_chunk_cache,
             active_uploads: ActiveTransferRegistry::new(),
             active_downloads: ActiveTransferRegistry::new(),
         }
@@ -2578,82 +2852,334 @@ impl REClient {
     ) -> impl Future<Output = anyhow::Result<UploadResponse>> + Send + use<'a> {
         let metadata = metadata.clone();
         async move {
-            validate_upload_request_sizes(&request, self.capabilities.max_cas_blob_size_bytes)?;
-            let uploaded_digests = upload_payload_digests(&request);
-            let response = upload_impl(
-                &self.names,
-                request,
-                self.bystream_compressor,
-                self.batch_update_compressor,
-                self.capabilities.max_total_batch_size,
-                self.runtime_opts.remote_cache_compression_threshold,
-                self.runtime_opts.max_concurrent_uploads_per_action,
-                &self.active_uploads,
-                |re_request| {
-                    let metadata = metadata.clone();
-                    async move {
-                        retry_grpc_request_with_client_reconnect(
-                            self.grpc_clients.clone(),
-                            GrpcClientKind::Cas,
-                            self.runtime_opts.retries,
-                            Duration::from_millis(self.runtime_opts.retry_max_delay_ms),
-                            || {
-                                let grpc_clients = self.grpc_clients.clone();
-                                let metadata = metadata.clone();
-                                let re_request = re_request.clone();
-                                async move {
-                                    let mut cas_client = grpc_clients.cas_client().await?;
-                                    Ok(cas_client
-                                        .batch_update_blobs(with_re_metadata_timeout(
-                                            re_request,
-                                            metadata,
-                                            self.runtime_opts.use_fbcode_metadata,
-                                            self.runtime_opts.grpc_request_timeout,
-                                        ))
-                                        .await?
-                                        .into_inner())
-                                }
-                            },
-                        )
-                        .await
-                    }
-                },
-                |segments| {
-                    let metadata = metadata.clone();
-                    async move {
-                        // The segments are streamed from the source and can't be sent again, so
-                        // the retry around the whole upload in upload_impl restarts it. Replace
-                        // a broken connection first, so the restart doesn't pick it again.
-                        let result = async {
-                            let mut bytestream_client =
-                                self.grpc_clients.bytestream_client().await?;
-                            Ok(bytestream_client
-                                .write(with_re_metadata(
-                                    segments,
-                                    &metadata,
-                                    self.runtime_opts.use_fbcode_metadata,
-                                ))
-                                .await?
-                                .into_inner())
-                        }
-                        .await;
-                        if let Err(err) = &result
-                            && is_broken_connection_error(err)
-                        {
-                            self.grpc_clients
-                                .reconnect_after_broken_connection(GrpcClientKind::ByteStream)
-                                .await;
-                        }
-                        result
-                    }
-                },
-            )
-            .await?;
-
-            self.mark_digests_exist_on_remote(uploaded_digests);
+            let (request, spliced_digests) = self
+                .upload_chunked_inlined_blobs(metadata.clone(), request)
+                .await?;
+            let (request, file_spliced_digests) =
+                self.upload_chunked_files(metadata.clone(), request).await?;
+            let response = self.upload_direct(metadata, request).await?;
+            self.mark_digests_exist_on_remote(spliced_digests);
+            self.mark_digests_exist_on_remote(file_spliced_digests);
 
             Ok(response)
         }
+    }
+
+    async fn upload_chunked_inlined_blobs(
+        &self,
+        metadata: RemoteExecutionMetadata,
+        mut request: UploadRequest,
+    ) -> anyhow::Result<(UploadRequest, Vec<TDigest>)> {
+        let Some(config) = self.fast_cdc_2020_upload_config() else {
+            return Ok((request, Vec::new()));
+        };
+
+        let inlined_blobs = request.inlined_blobs_with_digest.take().unwrap_or_default();
+        if inlined_blobs.is_empty() {
+            return Ok((request, Vec::new()));
+        }
+
+        let mut remaining_blobs = Vec::new();
+        let mut spliced_digests = Vec::new();
+
+        for blob in inlined_blobs {
+            if blob.digest.size_in_bytes <= 0
+                || blob.digest.size_in_bytes as u64 <= config.chunking_threshold_bytes()
+            {
+                remaining_blobs.push(blob);
+                continue;
+            }
+
+            let Some(digest_function) = self
+                .names
+                .digest_function_of(&blob.digest)
+                .map(DigestFunction::to_grpc)
+            else {
+                tracing::debug!(
+                    digest = %blob.digest,
+                    "Skipping FastCDC chunked upload because the digest function is ambiguous"
+                );
+                remaining_blobs.push(blob);
+                continue;
+            };
+
+            let chunked_digest = blob.digest.clone();
+            let chunks = chunk_inlined_blob_fast_cdc_2020(&blob, &config, digest_function)
+                .with_context(|| format!("Failed to chunk `{chunked_digest}` for upload"))?;
+            if chunks.is_empty() {
+                remaining_blobs.push(blob);
+                continue;
+            }
+
+            self.upload_fast_cdc_chunks(
+                metadata.clone(),
+                chunked_digest.clone(),
+                chunks,
+                &config,
+                digest_function,
+            )
+            .await?;
+            spliced_digests.push(chunked_digest);
+        }
+
+        request.inlined_blobs_with_digest = if remaining_blobs.is_empty() {
+            None
+        } else {
+            Some(remaining_blobs)
+        };
+        Ok((request, spliced_digests))
+    }
+
+    async fn upload_chunked_files(
+        &self,
+        metadata: RemoteExecutionMetadata,
+        mut request: UploadRequest,
+    ) -> anyhow::Result<(UploadRequest, Vec<TDigest>)> {
+        let Some(config) = self.fast_cdc_2020_upload_config() else {
+            return Ok((request, Vec::new()));
+        };
+
+        let files = request.files_with_digest.take().unwrap_or_default();
+        if files.is_empty() {
+            return Ok((request, Vec::new()));
+        }
+
+        let mut remaining_files = Vec::new();
+        let mut spliced_digests = Vec::new();
+
+        for file in files {
+            if file.digest.size_in_bytes <= 0
+                || file.digest.size_in_bytes as u64 <= config.chunking_threshold_bytes()
+            {
+                remaining_files.push(file);
+                continue;
+            }
+
+            let Some(digest_function) = self
+                .names
+                .digest_function_of(&file.digest)
+                .map(DigestFunction::to_grpc)
+            else {
+                tracing::debug!(
+                    digest = %file.digest,
+                    path = %file.name,
+                    "Skipping FastCDC chunked upload because the digest function is ambiguous"
+                );
+                remaining_files.push(file);
+                continue;
+            };
+
+            let chunked_digest = file.digest.clone();
+            let path = file.name.clone();
+            let chunk_config = config.clone();
+            let chunks = tokio::task::spawn_blocking(move || {
+                chunk_file_fast_cdc_2020(&path, &chunk_config, digest_function)
+            })
+            .await
+            .context("FastCDC chunking task failed")?
+            .with_context(|| format!("Failed to chunk `{chunked_digest}` for upload"))?;
+            if chunks.is_empty() {
+                remaining_files.push(file);
+                continue;
+            }
+
+            self.upload_fast_cdc_chunks(
+                metadata.clone(),
+                chunked_digest.clone(),
+                chunks,
+                &config,
+                digest_function,
+            )
+            .await?;
+            spliced_digests.push(chunked_digest);
+        }
+
+        request.files_with_digest = if remaining_files.is_empty() {
+            None
+        } else {
+            Some(remaining_files)
+        };
+        Ok((request, spliced_digests))
+    }
+
+    async fn upload_fast_cdc_chunks(
+        &self,
+        metadata: RemoteExecutionMetadata,
+        blob_digest: TDigest,
+        chunks: Vec<InlinedBlobWithDigest>,
+        config: &FastCdc2020Config,
+        digest_function: digest_function::Value,
+    ) -> anyhow::Result<()> {
+        let chunk_digests = chunks
+            .iter()
+            .map(|chunk| chunk.digest.clone())
+            .collect::<Vec<_>>();
+        self.write_fast_cdc_chunks_to_local_cache(&chunks, digest_function)
+            .await;
+        let missing = self
+            .get_digests_ttl(
+                &metadata,
+                GetDigestsTtlRequest {
+                    digests: chunk_digests.clone(),
+                    is_for_upload: Some(true),
+                    _dot_dot: (),
+                },
+            )
+            .await?
+            .digests_with_ttl
+            .into_iter()
+            .filter(|digest| digest.ttl == 0)
+            .map(|digest| digest.digest)
+            .collect::<HashSet<_>>();
+
+        let mut uploaded = HashSet::new();
+        let missing_chunks = chunks
+            .into_iter()
+            .filter(|chunk| missing.contains(&chunk.digest))
+            .filter(|chunk| uploaded.insert(chunk.digest.clone()))
+            .collect::<Vec<_>>();
+
+        if !missing_chunks.is_empty() {
+            self.upload_direct(
+                metadata.clone(),
+                UploadRequest {
+                    inlined_blobs_with_digest: Some(missing_chunks),
+                    upload_only_missing: false,
+                    ..Default::default()
+                },
+            )
+            .await?;
+        }
+
+        self.splice_blob(
+            metadata,
+            SpliceBlobRequest {
+                blob_digest,
+                chunk_digests,
+                chunking_function: config.chunking_function(),
+                ..Default::default()
+            },
+        )
+        .await?;
+
+        Ok(())
+    }
+
+    async fn write_fast_cdc_chunks_to_local_cache(
+        &self,
+        chunks: &[InlinedBlobWithDigest],
+        digest_function: digest_function::Value,
+    ) {
+        let Some(cache) = &self.local_chunk_cache else {
+            return;
+        };
+
+        for chunk in chunks {
+            cache
+                .write(&chunk.digest, &chunk.blob, Some(digest_function))
+                .await;
+        }
+    }
+
+    fn fast_cdc_2020_upload_config(&self) -> Option<FastCdc2020Config> {
+        if !self.runtime_opts.remote_cache_chunking || !self.capabilities.blob_splice_supported {
+            return None;
+        }
+
+        self.capabilities.fast_cdc_2020.clone()
+    }
+
+    fn fast_cdc_2020_download_config(&self) -> Option<FastCdc2020Config> {
+        if !self.runtime_opts.remote_cache_chunking || !self.capabilities.blob_split_supported {
+            return None;
+        }
+
+        self.capabilities.fast_cdc_2020.clone()
+    }
+
+    fn should_chunk_blob(&self, digest: &TDigest, config: &FastCdc2020Config) -> bool {
+        digest.size_in_bytes > 0 && digest.size_in_bytes as u64 > config.chunking_threshold_bytes()
+    }
+
+    async fn upload_direct(
+        &self,
+        metadata: RemoteExecutionMetadata,
+        request: UploadRequest,
+    ) -> anyhow::Result<UploadResponse> {
+        validate_upload_request_sizes(&request, self.capabilities.max_cas_blob_size_bytes)?;
+        let uploaded_digests = upload_payload_digests(&request);
+        let response = upload_impl(
+            &self.names,
+            request,
+            self.bystream_compressor,
+            self.batch_update_compressor,
+            self.capabilities.max_total_batch_size,
+            self.runtime_opts.remote_cache_compression_threshold,
+            self.runtime_opts.max_concurrent_uploads_per_action,
+            &self.active_uploads,
+            |re_request| {
+                let metadata = metadata.clone();
+                async move {
+                    retry_grpc_request_with_client_reconnect(
+                        self.grpc_clients.clone(),
+                        GrpcClientKind::Cas,
+                        self.runtime_opts.retries,
+                        Duration::from_millis(self.runtime_opts.retry_max_delay_ms),
+                        || {
+                            let grpc_clients = self.grpc_clients.clone();
+                            let metadata = metadata.clone();
+                            let re_request = re_request.clone();
+                            async move {
+                                let mut cas_client = grpc_clients.cas_client().await?;
+                                Ok(cas_client
+                                    .batch_update_blobs(with_re_metadata_timeout(
+                                        re_request,
+                                        metadata,
+                                        self.runtime_opts.use_fbcode_metadata,
+                                        self.runtime_opts.grpc_request_timeout,
+                                    ))
+                                    .await?
+                                    .into_inner())
+                            }
+                        },
+                    )
+                    .await
+                }
+            },
+            |segments| {
+                let metadata = metadata.clone();
+                async move {
+                    // The segments are streamed from the source and can't be sent again, so
+                    // the retry around the whole upload in upload_impl restarts it. Replace
+                    // a broken connection first, so the restart doesn't pick it again.
+                    let result = async {
+                        let mut bytestream_client = self.grpc_clients.bytestream_client().await?;
+                        Ok(bytestream_client
+                            .write(with_re_metadata(
+                                segments,
+                                &metadata,
+                                self.runtime_opts.use_fbcode_metadata,
+                            ))
+                            .await?
+                            .into_inner())
+                    }
+                    .await;
+                    if let Err(err) = &result
+                        && is_broken_connection_error(err)
+                    {
+                        self.grpc_clients
+                            .reconnect_after_broken_connection(GrpcClientKind::ByteStream)
+                            .await;
+                    }
+                    result
+                }
+            },
+        )
+        .await?;
+
+        self.mark_digests_exist_on_remote(uploaded_digests);
+
+        Ok(response)
     }
 
     fn mark_digests_exist_on_remote(&self, digests: impl IntoIterator<Item = TDigest>) {
@@ -2805,82 +3331,355 @@ impl REClient {
     ) -> impl Future<Output = anyhow::Result<DownloadResponse>> + Send + use<'a> {
         let metadata = metadata.clone();
         async move {
-            download_impl(
-                &self.runtime_opts,
-                &self.names,
-                request,
-                self.bystream_compressor,
-                self.capabilities.max_total_batch_size,
-                &self.active_downloads,
-                |re_request| {
-                    let metadata = metadata.clone();
-                    async move {
-                        retry_grpc_request_with_client_reconnect(
-                            self.grpc_clients.clone(),
-                            GrpcClientKind::Cas,
-                            self.runtime_opts.retries,
-                            Duration::from_millis(self.runtime_opts.retry_max_delay_ms),
-                            || {
-                                let grpc_clients = self.grpc_clients.clone();
-                                let metadata = metadata.clone();
-                                let re_request = re_request.clone();
-                                async move {
-                                    let mut client = grpc_clients.cas_client().await?;
-                                    Ok(client
-                                        .batch_read_blobs(with_re_metadata_timeout(
-                                            re_request,
-                                            metadata,
-                                            self.runtime_opts.use_fbcode_metadata,
-                                            self.runtime_opts.grpc_request_timeout,
-                                        ))
-                                        .await?
-                                        .into_inner())
-                                }
-                            },
-                        )
-                        .await
+            let (request, chunked_inlined_blobs) = self
+                .download_chunked_blobs(metadata.clone(), request)
+                .await?;
+            let mut response = self.download_direct(metadata, request).await?;
+            if !chunked_inlined_blobs.is_empty() {
+                let mut chunked_inlined_blobs =
+                    chunked_inlined_blobs.into_iter().collect::<HashMap<_, _>>();
+                let direct_inlined_blobs = response.inlined_blobs.take().unwrap_or_default();
+                let mut direct_inlined_blobs = direct_inlined_blobs.into_iter();
+                let mut inlined_blobs = Vec::new();
+                for index in 0..chunked_inlined_blobs.len() + direct_inlined_blobs.len() {
+                    if let Some(chunked_blob) = chunked_inlined_blobs.remove(&index) {
+                        inlined_blobs.push(chunked_blob);
+                    } else if let Some(direct_blob) = direct_inlined_blobs.next() {
+                        inlined_blobs.push(direct_blob);
                     }
+                }
+                response.inlined_blobs = Some(inlined_blobs);
+            }
+
+            Ok(response)
+        }
+    }
+
+    async fn download_chunked_blobs(
+        &self,
+        metadata: RemoteExecutionMetadata,
+        mut request: DownloadRequest,
+    ) -> anyhow::Result<(DownloadRequest, Vec<(usize, InlinedDigestWithStatus)>)> {
+        let Some(config) = self.fast_cdc_2020_download_config() else {
+            return Ok((request, Vec::new()));
+        };
+
+        let inlined_digests = request.inlined_digests.take().unwrap_or_default();
+        let file_digests = request.file_digests.take().unwrap_or_default();
+        if inlined_digests.is_empty() && file_digests.is_empty() {
+            return Ok((request, Vec::new()));
+        }
+
+        let mut remaining_inlined_digests = Vec::new();
+        let mut chunked_inlined_blobs = Vec::new();
+        for (index, digest) in inlined_digests.into_iter().enumerate() {
+            if !self.should_chunk_blob(&digest, &config) {
+                remaining_inlined_digests.push(digest);
+                continue;
+            }
+
+            let blob = self
+                .download_fast_cdc_blob(metadata.clone(), digest.clone(), &config)
+                .await?;
+            chunked_inlined_blobs.push((
+                index,
+                InlinedDigestWithStatus {
+                    digest,
+                    status: tstatus_ok(),
+                    blob,
                 },
-                |read_request| {
-                    let metadata = metadata.clone();
-                    async move {
-                        let response = retry_grpc_request_with_client_reconnect(
-                            self.grpc_clients.clone(),
-                            GrpcClientKind::ByteStream,
-                            self.runtime_opts.retries,
-                            Duration::from_millis(self.runtime_opts.retry_max_delay_ms),
-                            || {
-                                let grpc_clients = self.grpc_clients.clone();
-                                let metadata = metadata.clone();
-                                let read_request = read_request.clone();
-                                async move {
-                                    let mut client = grpc_clients.bytestream_client().await?;
-                                    Ok(client
-                                        .read(with_re_metadata(
-                                            read_request,
-                                            &metadata,
-                                            self.runtime_opts.use_fbcode_metadata,
-                                        ))
-                                        .await?
-                                        .into_inner())
-                                }
-                            },
-                        )
-                        .await?;
-                        Ok(Box::pin(response.into_stream()))
-                    }
-                },
-                || {
-                    let grpc_clients = self.grpc_clients.clone();
-                    async move {
-                        grpc_clients
-                            .reconnect_after_broken_connection(GrpcClientKind::ByteStream)
-                            .await;
-                    }
+            ));
+        }
+
+        let mut remaining_file_digests = Vec::new();
+        for file in file_digests {
+            if !self.should_chunk_blob(&file.named_digest.digest, &config) {
+                remaining_file_digests.push(file);
+                continue;
+            }
+
+            self.download_fast_cdc_file(metadata.clone(), file, &config)
+                .await?;
+        }
+
+        request.inlined_digests = if remaining_inlined_digests.is_empty() {
+            None
+        } else {
+            Some(remaining_inlined_digests)
+        };
+        request.file_digests = if remaining_file_digests.is_empty() {
+            None
+        } else {
+            Some(remaining_file_digests)
+        };
+
+        Ok((request, chunked_inlined_blobs))
+    }
+
+    async fn download_fast_cdc_blob(
+        &self,
+        metadata: RemoteExecutionMetadata,
+        digest: TDigest,
+        config: &FastCdc2020Config,
+    ) -> anyhow::Result<Vec<u8>> {
+        let split = self
+            .split_blob(
+                metadata.clone(),
+                SplitBlobRequest {
+                    blob_digest: digest.clone(),
+                    chunking_function: config.chunking_function(),
+                    ..Default::default()
                 },
             )
-            .await
+            .await?;
+        let chunk_digests = split.chunk_digests;
+        let chunk_blobs = self
+            .download_fast_cdc_chunks(metadata, &chunk_digests)
+            .await?;
+
+        let mut blob = Vec::new();
+        for chunk_digest in chunk_digests {
+            let chunk_blob = chunk_blobs
+                .get(&chunk_digest)
+                .with_context(|| format!("Chunked download missing chunk `{chunk_digest}`"))?;
+            blob.extend_from_slice(chunk_blob);
         }
+        validate_downloaded_blob(
+            &digest,
+            &blob,
+            self.names
+                .digest_function_of(&digest)
+                .map(DigestFunction::to_grpc),
+        )?;
+
+        Ok(blob)
+    }
+
+    async fn download_fast_cdc_chunks(
+        &self,
+        metadata: RemoteExecutionMetadata,
+        chunk_digests: &[TDigest],
+    ) -> anyhow::Result<HashMap<TDigest, Vec<u8>>> {
+        let mut chunk_blobs = HashMap::new();
+        let mut missing_digests = Vec::new();
+        let mut queued_missing = HashSet::new();
+
+        for digest in chunk_digests {
+            if chunk_blobs.contains_key(digest) {
+                continue;
+            }
+            if let Some(cache) = &self.local_chunk_cache {
+                if let Some(blob) = cache
+                    .read(
+                        digest,
+                        self.names
+                            .digest_function_of(&digest)
+                            .map(DigestFunction::to_grpc),
+                    )
+                    .await?
+                {
+                    chunk_blobs.insert(digest.clone(), blob);
+                    continue;
+                }
+            }
+            if queued_missing.insert(digest.clone()) {
+                missing_digests.push(digest.clone());
+            }
+        }
+
+        if missing_digests.is_empty() {
+            return Ok(chunk_blobs);
+        }
+
+        let response = self
+            .download_direct(
+                metadata,
+                DownloadRequest {
+                    inlined_digests: Some(missing_digests.clone()),
+                    ..Default::default()
+                },
+            )
+            .await?;
+        let remote_chunk_blobs = response.inlined_blobs.unwrap_or_default();
+        anyhow::ensure!(
+            remote_chunk_blobs.len() == missing_digests.len(),
+            "Chunked download received {} chunks, expected {}",
+            remote_chunk_blobs.len(),
+            missing_digests.len()
+        );
+
+        for (expected_digest, chunk_blob) in missing_digests.into_iter().zip(remote_chunk_blobs) {
+            anyhow::ensure!(
+                chunk_blob.digest == expected_digest,
+                "Chunked download received digest `{}`, expected `{expected_digest}`",
+                chunk_blob.digest
+            );
+            if let Some(cache) = &self.local_chunk_cache {
+                cache
+                    .write(
+                        &expected_digest,
+                        &chunk_blob.blob,
+                        self.names
+                            .digest_function_of(&expected_digest)
+                            .map(DigestFunction::to_grpc),
+                    )
+                    .await;
+            }
+            chunk_blobs.insert(expected_digest, chunk_blob.blob);
+        }
+
+        Ok(chunk_blobs)
+    }
+
+    async fn download_fast_cdc_file(
+        &self,
+        metadata: RemoteExecutionMetadata,
+        file: NamedDigestWithPermissions,
+        config: &FastCdc2020Config,
+    ) -> anyhow::Result<()> {
+        let split = self
+            .split_blob(
+                metadata.clone(),
+                SplitBlobRequest {
+                    blob_digest: file.named_digest.digest.clone(),
+                    chunking_function: config.chunking_function(),
+                    ..Default::default()
+                },
+            )
+            .await?;
+        let chunk_digests = split.chunk_digests;
+        let chunk_blobs = self
+            .download_fast_cdc_chunks(metadata, &chunk_digests)
+            .await?;
+
+        let mut opts = OpenOptions::new();
+        opts.read(true).write(true).create_new(true);
+        #[cfg(unix)]
+        {
+            if file.is_executable {
+                opts.mode(0o755);
+            } else {
+                opts.mode(0o644);
+            }
+        }
+
+        let mut output = opts
+            .open(&file.named_digest.name)
+            .await
+            .context("Error opening")?;
+        let mut hash_validators = BlobHashValidators::new(
+            &file.named_digest.digest.hash,
+            self.names
+                .digest_function_of(&file.named_digest.digest)
+                .map(DigestFunction::to_grpc),
+        )?;
+        let mut copied_bytes = 0usize;
+
+        for chunk_digest in chunk_digests {
+            let chunk_blob = chunk_blobs
+                .get(&chunk_digest)
+                .with_context(|| format!("Chunked download missing chunk `{chunk_digest}`"))?;
+            copied_bytes = copied_bytes
+                .checked_add(chunk_blob.len())
+                .with_context(|| {
+                    format!(
+                        "Downloaded blob is too large to validate on this platform: {}",
+                        file.named_digest.digest
+                    )
+                })?;
+            hash_validators.update(&chunk_blob);
+            output
+                .write_all(&chunk_blob)
+                .await
+                .with_context(|| format!("Error writing chunk of: {}", file.named_digest.digest))?;
+        }
+        validate_downloaded_blob_size(&file.named_digest.digest, copied_bytes)?;
+        hash_validators.finish(&file.named_digest.digest)?;
+        output.flush().await.context("Error flushing")?;
+
+        Ok(())
+    }
+
+    async fn download_direct(
+        &self,
+        metadata: RemoteExecutionMetadata,
+        request: DownloadRequest,
+    ) -> anyhow::Result<DownloadResponse> {
+        download_impl(
+            &self.runtime_opts,
+            &self.names,
+            request,
+            self.bystream_compressor,
+            self.capabilities.max_total_batch_size,
+            &self.active_downloads,
+            |re_request| {
+                let metadata = metadata.clone();
+                async move {
+                    retry_grpc_request_with_client_reconnect(
+                        self.grpc_clients.clone(),
+                        GrpcClientKind::Cas,
+                        self.runtime_opts.retries,
+                        Duration::from_millis(self.runtime_opts.retry_max_delay_ms),
+                        || {
+                            let grpc_clients = self.grpc_clients.clone();
+                            let metadata = metadata.clone();
+                            let re_request = re_request.clone();
+                            async move {
+                                let mut client = grpc_clients.cas_client().await?;
+                                Ok(client
+                                    .batch_read_blobs(with_re_metadata_timeout(
+                                        re_request,
+                                        metadata,
+                                        self.runtime_opts.use_fbcode_metadata,
+                                        self.runtime_opts.grpc_request_timeout,
+                                    ))
+                                    .await?
+                                    .into_inner())
+                            }
+                        },
+                    )
+                    .await
+                }
+            },
+            |read_request| {
+                let metadata = metadata.clone();
+                async move {
+                    let response = retry_grpc_request_with_client_reconnect(
+                        self.grpc_clients.clone(),
+                        GrpcClientKind::ByteStream,
+                        self.runtime_opts.retries,
+                        Duration::from_millis(self.runtime_opts.retry_max_delay_ms),
+                        || {
+                            let grpc_clients = self.grpc_clients.clone();
+                            let metadata = metadata.clone();
+                            let read_request = read_request.clone();
+                            async move {
+                                let mut client = grpc_clients.bytestream_client().await?;
+                                Ok(client
+                                    .read(with_re_metadata(
+                                        read_request,
+                                        &metadata,
+                                        self.runtime_opts.use_fbcode_metadata,
+                                    ))
+                                    .await?
+                                    .into_inner())
+                            }
+                        },
+                    )
+                    .await?;
+                    Ok(Box::pin(response.into_stream()))
+                }
+            },
+            || {
+                let grpc_clients = self.grpc_clients.clone();
+                async move {
+                    grpc_clients
+                        .reconnect_after_broken_connection(GrpcClientKind::ByteStream)
+                        .await;
+                }
+            },
+        )
+        .await
     }
 
     pub async fn get_digests_ttl(
@@ -5023,6 +5822,7 @@ mod tests {
             cas_ttl_secs: 0,
             find_missing_blobs_batch_size: 100,
             batch_read_zstd: false,
+            remote_cache_chunking: false,
             remote_cache_compression_threshold: DEFAULT_REMOTE_CACHE_COMPRESSION_THRESHOLD,
             retries: DEFAULT_RETRIES,
             retry_max_delay_ms: DEFAULT_RETRY_MAX_DELAY_MILLIS,
@@ -7321,7 +8121,14 @@ mod tests {
             })
         );
         let config = config.unwrap();
+        assert_eq!(config.min_chunk_size_bytes(), 64 * 1024);
+        assert_eq!(config.max_chunk_size_bytes(), 1024 * 1024);
+        assert_eq!(config.chunking_threshold_bytes(), 1024 * 1024);
         assert_eq!(config.chunking_function(), TChunkingFunction::FastCdc2020);
+        assert_eq!(
+            config.normalization_level(),
+            fastcdc::v2020::Normalization::Level2
+        );
         assert_eq!(config.seed, 7);
 
         let invalid_avg = fast_cdc_2020_config_from_capabilities(Some(&CacheCapabilities {
@@ -7542,6 +8349,194 @@ mod tests {
         assert!(wrong_size.contains("SpliceBlob request"));
 
         Ok(())
+    }
+
+    #[test]
+    fn test_validate_remote_cache_chunking_enabled() -> anyhow::Result<()> {
+        let mut capabilities = test_re_capabilities();
+        validate_remote_cache_chunking_enabled(false, &capabilities)?;
+
+        let missing_split = validate_remote_cache_chunking_enabled(true, &capabilities)
+            .unwrap_err()
+            .to_string();
+        assert!(missing_split.contains("SplitBlob"));
+
+        capabilities.blob_split_supported = true;
+        let missing_splice = validate_remote_cache_chunking_enabled(true, &capabilities)
+            .unwrap_err()
+            .to_string();
+        assert!(missing_splice.contains("SpliceBlob"));
+
+        capabilities.blob_splice_supported = true;
+        let missing_fast_cdc = validate_remote_cache_chunking_enabled(true, &capabilities)
+            .unwrap_err()
+            .to_string();
+        assert!(missing_fast_cdc.contains("FastCDC 2020"));
+
+        capabilities.fast_cdc_2020 = Some(FastCdc2020Config {
+            avg_chunk_size_bytes: DEFAULT_FAST_CDC_2020_AVG_CHUNK_SIZE,
+            seed: 0,
+        });
+        validate_remote_cache_chunking_enabled(true, &capabilities)?;
+
+        Ok(())
+    }
+
+    #[test]
+    fn test_chunk_inlined_blob_fast_cdc_2020() -> anyhow::Result<()> {
+        let data = (0..10_000)
+            .map(|value| (value % 251) as u8)
+            .collect::<Vec<_>>();
+        let blob = InlinedBlobWithDigest {
+            digest: digest_for_test_data(&data),
+            blob: data.clone(),
+            ..Default::default()
+        };
+        let config = FastCdc2020Config {
+            avg_chunk_size_bytes: 1024,
+            seed: 0,
+        };
+
+        let chunks =
+            chunk_inlined_blob_fast_cdc_2020(&blob, &config, digest_function::Value::Sha256)?;
+
+        assert!(chunks.len() > 1);
+        let mut reassembled = Vec::new();
+        for chunk in &chunks {
+            validate_downloaded_blob(
+                &chunk.digest,
+                &chunk.blob,
+                Some(digest_function::Value::Sha256),
+            )?;
+            assert!(chunk.digest.size_in_bytes <= config.max_chunk_size_bytes() as i64);
+            reassembled.extend_from_slice(&chunk.blob);
+        }
+        assert_eq!(reassembled, data);
+
+        let chunk_digests = chunks
+            .into_iter()
+            .map(|chunk| tdigest_to(&chunk.digest))
+            .collect::<Vec<_>>();
+        validate_chunk_digests_reconstruct_blob(
+            "FastCDC test",
+            &tdigest_to(&blob.digest),
+            &chunk_digests,
+        )?;
+
+        Ok(())
+    }
+
+    #[test]
+    fn test_chunk_file_fast_cdc_2020() -> anyhow::Result<()> {
+        let work = tempfile::tempdir()?;
+        let path = work.path().join("blob");
+        let data = (0..10_000)
+            .map(|value| ((value * 7) % 251) as u8)
+            .collect::<Vec<_>>();
+        std::fs::write(&path, &data)?;
+
+        let blob = InlinedBlobWithDigest {
+            digest: digest_for_test_data(&data),
+            blob: data,
+            ..Default::default()
+        };
+        let config = FastCdc2020Config {
+            avg_chunk_size_bytes: 1024,
+            seed: 0,
+        };
+        let inlined_chunks =
+            chunk_inlined_blob_fast_cdc_2020(&blob, &config, digest_function::Value::Sha256)?;
+        let file_chunks = chunk_file_fast_cdc_2020(
+            path.to_str().context("temp path is not utf8")?,
+            &config,
+            digest_function::Value::Sha256,
+        )?;
+
+        assert_eq!(
+            inlined_chunks
+                .iter()
+                .map(|chunk| &chunk.digest)
+                .collect::<Vec<_>>(),
+            file_chunks
+                .iter()
+                .map(|chunk| &chunk.digest)
+                .collect::<Vec<_>>()
+        );
+        assert_eq!(
+            inlined_chunks
+                .iter()
+                .map(|chunk| &chunk.blob)
+                .collect::<Vec<_>>(),
+            file_chunks
+                .iter()
+                .map(|chunk| &chunk.blob)
+                .collect::<Vec<_>>()
+        );
+
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn test_local_chunk_cache_reads_valid_chunks() -> anyhow::Result<()> {
+        let work = tempfile::tempdir()?;
+        let cache = LocalChunkCache::new(work.path().to_path_buf());
+        let data = b"cached chunk".to_vec();
+        let digest = digest_for_test_data(&data);
+
+        assert!(
+            cache
+                .read(&digest, Some(digest_function::Value::Sha256))
+                .await?
+                .is_none()
+        );
+        cache
+            .write(&digest, &data, Some(digest_function::Value::Sha256))
+            .await;
+
+        assert_eq!(
+            cache
+                .read(&digest, Some(digest_function::Value::Sha256))
+                .await?,
+            Some(data)
+        );
+
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn test_local_chunk_cache_ignores_corrupt_chunks() -> anyhow::Result<()> {
+        let work = tempfile::tempdir()?;
+        let cache = LocalChunkCache::new(work.path().to_path_buf());
+        let data = b"cached chunk".to_vec();
+        let digest = digest_for_test_data(&data);
+
+        cache
+            .write(&digest, &data, Some(digest_function::Value::Sha256))
+            .await;
+        let path = cache.path_for(&digest).context("expected cache path")?;
+        tokio::fs::write(&path, b"bad").await?;
+
+        assert!(
+            cache
+                .read(&digest, Some(digest_function::Value::Sha256))
+                .await?
+                .is_none()
+        );
+        assert!(!path.exists());
+
+        Ok(())
+    }
+
+    #[test]
+    fn test_local_chunk_cache_rejects_non_hex_paths() {
+        let cache = LocalChunkCache::new(PathBuf::from("cache"));
+        let digest = TDigest {
+            hash: "../not-a-digest".to_owned(),
+            size_in_bytes: 1,
+            ..Default::default()
+        };
+
+        assert!(cache.path_for(&digest).is_none());
     }
 }
 
