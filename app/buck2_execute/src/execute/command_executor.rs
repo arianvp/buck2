@@ -344,6 +344,7 @@ fn re_create_action(
                 .transpose()
                 .buck_error_context("Cannot convert timeout to GRPC")?,
             do_not_cache,
+            platform: Some(platform.clone()),
             ..Default::default()
         };
         #[cfg(fbcode_build)]
@@ -357,7 +358,7 @@ fn re_create_action(
     let mut command = RE::Command {
         arguments: command_args,
         #[allow(deprecated)]
-        platform: Some(platform),
+        platform: Some(platform.clone()),
         working_directory: working_directory.as_str().to_owned(),
         environment_variables: environment
             .iter()
@@ -419,6 +420,7 @@ fn re_create_action(
 
     let mut action_and_blobs = ActionDigestAndBlobsBuilder::new(digest_config);
 
+    #[allow(clippy::needless_update)] // Defaults are needed internally but not in OSS
     let mut action = RE::Action {
         input_root_digest: Some(input_digest.to_grpc()),
         command_digest: Some(action_and_blobs.add_command(&command).to_grpc()),
@@ -432,6 +434,7 @@ fn re_create_action(
             .unwrap_or_default(),
         #[cfg(fbcode_build)]
         allow_unsandboxed_action_cache_uploads,
+        platform: Some(platform),
         #[cfg(fbcode_build)]
         worker_tool_action_digest: worker_tool_init_action.clone().map(|a| a.action.to_grpc()),
         ..Default::default()
