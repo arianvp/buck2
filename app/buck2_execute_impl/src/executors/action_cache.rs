@@ -40,6 +40,8 @@ use buck2_util::time_span::TimeSpan;
 use dice_futures::cancellation::CancellationContext;
 use dupe::Dupe;
 use prost::Message;
+use remote_execution::TCode;
+use remote_execution::TCodeReasonGroup;
 
 use crate::re::download::DownloadResult;
 use crate::re::download::download_action_results;
@@ -54,6 +56,7 @@ pub struct ActionCacheChecker {
     pub invocation_re_use_case: RemoteExecutorUseCase,
     pub re_action_key: Option<String>,
     pub upload_all_actions: bool,
+    pub remote_cache_unavailable_fallback: bool,
     pub knobs: ExecutorGlobalKnobs,
     pub paranoid: Option<ParanoidDownloader>,
     pub output_trees_download_config: OutputTreesDownloadConfig,
@@ -87,6 +90,7 @@ async fn query_action_cache_and_download_result(
     manager: CommandExecutionManager,
     cancellations: &CancellationContext,
     upload_all_actions: bool,
+    remote_cache_unavailable_fallback: bool,
     details: RemoteCommandExecutionDetails,
     output_trees_download_config: &OutputTreesDownloadConfig,
 ) -> ControlFlow<CommandExecutionResult, CommandExecutionManager> {
@@ -132,6 +136,18 @@ async fn query_action_cache_and_download_result(
         },
     )
     .await;
+
+    if let Err(e) = &action_cache_response
+        && remote_cache_unavailable_fallback
+        && is_remote_cache_unavailable(e)
+    {
+        tracing::info!(
+            "Ignoring unavailable remote cache for action `{}` and continuing execution: {:#}",
+            digest,
+            e
+        );
+        return ControlFlow::Continue(manager);
+    }
 
     let identity = None; // TODO(#503): implement this
     if upload_all_actions {
@@ -305,6 +321,7 @@ impl PreparedCommandOptionalExecutor for ActionCacheChecker {
             manager,
             cancellations,
             self.upload_all_actions,
+            self.remote_cache_unavailable_fallback,
             details,
             &self.output_trees_download_config,
         )
@@ -321,6 +338,7 @@ pub struct RemoteDepFileCacheChecker {
     pub invocation_re_use_case: RemoteExecutorUseCase,
     pub re_action_key: Option<String>,
     pub upload_all_actions: bool,
+    pub remote_cache_unavailable_fallback: bool,
     pub knobs: ExecutorGlobalKnobs,
     pub paranoid: Option<ParanoidDownloader>,
     pub output_trees_download_config: OutputTreesDownloadConfig,
@@ -373,11 +391,26 @@ impl PreparedCommandOptionalExecutor for RemoteDepFileCacheChecker {
             manager,
             cancellations,
             self.upload_all_actions,
+            self.remote_cache_unavailable_fallback,
             details,
             &self.output_trees_download_config,
         )
         .await
     }
+}
+
+fn is_remote_cache_unavailable(error: &buck2_error::Error) -> bool {
+    error.has_tag(ErrorTag::ReUnavailable)
+        || error.has_tag(ErrorTag::ReDeadlineExceeded)
+        || error.has_tag(ErrorTag::ReConnection)
+        || error
+            .find_typed_context::<RemoteExecutionError>()
+            .is_some_and(|re_client_error| {
+                matches!(
+                    re_client_error.code,
+                    TCode::UNAVAILABLE | TCode::DEADLINE_EXCEEDED
+                ) || re_client_error.group == TCodeReasonGroup::RE_CONNECTION
+            })
 }
 
 fn command_execution_kind_for_cache_type(
@@ -387,5 +420,51 @@ fn command_execution_kind_for_cache_type(
     match cache_type {
         CacheType::ActionCache => CommandExecutionKind::ActionCache { details },
         CacheType::RemoteDepFileCache(_) => CommandExecutionKind::RemoteDepFileCache { details },
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use buck2_execute::re::error::test_re_error;
+
+    use super::*;
+
+    #[test]
+    fn treats_unavailable_cache_errors_as_fallbackable() {
+        let error = test_re_error("remote cache unavailable", TCode::UNAVAILABLE);
+
+        assert!(is_remote_cache_unavailable(&error));
+    }
+
+    #[test]
+    fn treats_deadline_cache_errors_as_fallbackable() {
+        let error = test_re_error("remote cache timeout", TCode::DEADLINE_EXCEEDED);
+
+        assert!(is_remote_cache_unavailable(&error));
+    }
+
+    #[test]
+    fn does_not_fallback_on_cache_permission_errors() {
+        let error = test_re_error("remote cache denied", TCode::PERMISSION_DENIED);
+
+        assert!(!is_remote_cache_unavailable(&error));
+    }
+
+    #[test]
+    fn treats_transport_tags_as_fallbackable() {
+        let unavailable = buck2_error::buck2_error!(
+            buck2_error::ErrorTag::ReUnavailable,
+            "transport unavailable"
+        );
+        let deadline = buck2_error::buck2_error!(
+            buck2_error::ErrorTag::ReDeadlineExceeded,
+            "transport deadline"
+        );
+        let connection =
+            buck2_error::buck2_error!(buck2_error::ErrorTag::ReConnection, "connection failed");
+
+        assert!(is_remote_cache_unavailable(&unavailable));
+        assert!(is_remote_cache_unavailable(&deadline));
+        assert!(is_remote_cache_unavailable(&connection));
     }
 }
