@@ -21,6 +21,8 @@ use re_grpc_proto::build::bazel::remote::execution::v2::ExecuteRequest;
 use re_grpc_proto::build::bazel::remote::execution::v2::FindMissingBlobsRequest;
 use re_grpc_proto::build::bazel::remote::execution::v2::GetActionResultRequest;
 use re_grpc_proto::build::bazel::remote::execution::v2::GetCapabilitiesRequest;
+use re_grpc_proto::build::bazel::remote::execution::v2::SpliceBlobRequest;
+use re_grpc_proto::build::bazel::remote::execution::v2::SplitBlobRequest;
 use re_grpc_proto::build::bazel::remote::execution::v2::UpdateActionResultRequest;
 use re_grpc_proto::build::bazel::remote::execution::v2::batch_update_blobs_request::Request;
 use re_grpc_proto::build::bazel::remote::execution::v2::digest_function;
@@ -179,6 +181,36 @@ impl BlobNames {
         Ok(groups
             .map(|(function, group)| (NamedFunction(Self::field(function)), group))
             .collect())
+    }
+
+    /// A request for how the CAS split the blob of `blob` into chunks.
+    pub(crate) fn split_blob(
+        &self,
+        blob: &TDigest,
+        chunking_function: i32,
+    ) -> Result<SplitBlobRequest, UnsupportedDigestFunction> {
+        Ok(SplitBlobRequest {
+            instance_name: self.instance_name(),
+            blob_digest: Some(tdigest_to(blob)),
+            digest_function: self.digest_function(&self.servers.cas, blob)?,
+            chunking_function,
+        })
+    }
+
+    /// A request to put the blob of `blob` together from `chunks`.
+    pub(crate) fn splice_blob(
+        &self,
+        blob: &TDigest,
+        chunks: Vec<Digest>,
+        chunking_function: i32,
+    ) -> Result<SpliceBlobRequest, UnsupportedDigestFunction> {
+        Ok(SpliceBlobRequest {
+            instance_name: self.instance_name(),
+            blob_digest: Some(tdigest_to(blob)),
+            chunk_digests: chunks,
+            digest_function: self.digest_function(&self.servers.cas, blob)?,
+            chunking_function,
+        })
     }
 
     pub(crate) fn find_missing_blobs(

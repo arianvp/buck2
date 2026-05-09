@@ -58,8 +58,8 @@ uses. Buck2 asks them which digest functions they support, and an action fails
 when it needs a server that does not list the function.
 
 When capabilities are enabled, Buck2 records compressed ByteStream support,
-action-cache update support, SplitBlob/SpliceBlob support, execution priority
-ranges, and CAS upload limits in the daemon logs. If the server advertises
+action-cache update support, SplitBlob/SpliceBlob support, FastCDC 2020 chunking
+parameters, execution priority ranges, and CAS upload limits in the daemon logs. If the server advertises
 `max_cas_blob_size_bytes`, Buck2 rejects larger CAS uploads locally instead of
 waiting for the server to return an upload error.
 
@@ -96,4 +96,6 @@ result. Buck2 also rejects malformed `BatchUpdateBlobs` replies
 and `BatchReadBlobs` replies where the returned digests do not match the
 requested batch, so batch cache operations require a successful response for
 every requested digest. `FindMissingBlobs` replies are also checked so a server
-cannot report unexpected or duplicate missing digests.
+cannot report unexpected or duplicate missing digests. Buck2's SplitBlob and SpliceBlob wrappers also validate that
+chunk digests can reconstruct the declared blob before those chunk lists are
+used by future chunked cache transfers.
