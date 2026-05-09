@@ -1704,7 +1704,8 @@ impl REClient {
         let metadata = metadata.clone();
         async move {
             validate_upload_request_sizes(&request, self.capabilities.max_cas_blob_size_bytes)?;
-            upload_impl(
+            let uploaded_digests = upload_payload_digests(&request);
+            let response = upload_impl(
                 &self.names,
                 request,
                 self.bystream_compressor,
@@ -1750,7 +1751,18 @@ impl REClient {
                     }
                 },
             )
-            .await
+            .await?;
+
+            self.mark_digests_exist_on_remote(uploaded_digests);
+
+            Ok(response)
+        }
+    }
+
+    fn mark_digests_exist_on_remote(&self, digests: impl IntoIterator<Item = TDigest>) {
+        let mut find_missing_cache = self.find_missing_cache.lock().unwrap();
+        for digest in digests {
+            find_missing_cache.put(digest, DigestRemoteState::ExistsOnRemote);
         }
     }
 
@@ -2078,6 +2090,19 @@ fn validate_upload_request_sizes(
     }
 
     Ok(())
+}
+
+fn upload_payload_digests(request: &UploadRequest) -> Vec<TDigest> {
+    let mut digests = Vec::new();
+
+    if let Some(blobs) = &request.inlined_blobs_with_digest {
+        digests.extend(blobs.iter().map(|blob| blob.digest.clone()));
+    }
+    if let Some(files) = &request.files_with_digest {
+        digests.extend(files.iter().map(|file| file.digest.clone()));
+    }
+
+    digests
 }
 
 fn digest_name(digest: &Digest) -> String {
