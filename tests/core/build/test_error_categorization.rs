@@ -822,6 +822,17 @@ async fn test_re_execute_failure(buck: &Buck) -> anyhow::Result<()> {
 }
 
 #[buck_test(write_invocation_record = true, meta_only = "remote execution")]
+async fn test_re_execute_missing_inputs_retries(buck: &Buck) -> anyhow::Result<()> {
+    // Upload action if necessary
+    buck.build(&["//:run_action", "--remote-only"]).await?;
+    buck.clean(&[]).await?;
+    buck.build(&["//:run_action", "--no-remote-cache"])
+        .env("BUCK2_TEST_FAIL_RE_EXECUTE_MISSING_INPUTS_ONCE", "true")
+        .await?;
+    Ok(())
+}
+
+#[buck_test(write_invocation_record = true, meta_only = "remote execution")]
 async fn test_local_incompatible(buck: &Buck) -> anyhow::Result<()> {
     let res = buck
         .build(&["//:local_run_action", "--remote-only", "--no-remote-cache"])
