@@ -15,6 +15,7 @@ use std::io;
 use std::io::Cursor;
 use std::io::SeekFrom;
 use std::num::NonZeroUsize;
+use std::path::PathBuf;
 use std::pin::Pin;
 use std::sync::Arc;
 use std::sync::LazyLock;
@@ -116,6 +117,7 @@ use crate::request::*;
 use crate::response::*;
 
 const DEFAULT_MAX_TOTAL_BATCH_SIZE: usize = 4 * 1000 * 1000;
+const DEFAULT_REMOTE_CACHE_COMPRESSION_THRESHOLD: usize = 100;
 const DEFAULT_RETRIES: usize = 5;
 const GRPC_RETRY_INITIAL_DELAY_MILLIS: u64 = 100;
 const DEFAULT_RETRY_MAX_DELAY_MILLIS: u64 = 5000;
@@ -704,6 +706,8 @@ pub struct RECapabilities {
     /// Compressors supported by the "compressed-blobs" bytestream resources. Also used to decide
     /// whether we can request zstd-compressed `BatchReadBlobs` responses.
     supported_compressors: Vec<Compressor>,
+    /// Compressors supported for BatchUpdateBlobs inlined data.
+    supported_batch_update_compressors: Vec<Compressor>,
     /// Supported nonzero execution priority ranges.
     execution_priority_ranges: Vec<PriorityRange>,
     /// Whether the action cache accepts updates, if advertised by the server.
@@ -728,6 +732,8 @@ pub struct RERuntimeOpts {
     find_missing_blobs_batch_size: usize,
     /// Whether to request zstd-compressed `BatchReadBlobs` responses (server supports zstd).
     batch_read_zstd: bool,
+    /// Minimum blob size for remote cache compression.
+    remote_cache_compression_threshold: usize,
     /// Number of retries to apply for transient gRPC errors.
     retries: usize,
     /// Maximum delay between retry attempts.
@@ -755,6 +761,14 @@ impl Compressor {
             Some(Self::Brotli)
         } else {
             None
+        }
+    }
+
+    fn as_grpc(self) -> i32 {
+        match self {
+            Self::Zstd => compressor::Value::Zstd as i32,
+            Self::Deflate => compressor::Value::Deflate as i32,
+            Self::Brotli => compressor::Value::Brotli as i32,
         }
     }
 
@@ -832,6 +846,45 @@ fn execution_enabled_from_capabilities(
     execution_capabilities.is_some_and(|capabilities| capabilities.exec_enabled)
 }
 
+fn select_preferred_compressor(compressors: &[Compressor]) -> Option<Compressor> {
+    if compressors.contains(&Compressor::Zstd) {
+        Some(Compressor::Zstd)
+    } else if compressors.contains(&Compressor::Brotli) {
+        Some(Compressor::Brotli)
+    } else if compressors.contains(&Compressor::Deflate) {
+        Some(Compressor::Deflate)
+    } else {
+        None
+    }
+}
+
+fn compression_for_blob(
+    compressor: Option<Compressor>,
+    size_in_bytes: i64,
+    threshold: usize,
+) -> Option<Compressor> {
+    let size = usize::try_from(size_in_bytes).ok()?;
+    if size == 0 || size < threshold {
+        None
+    } else {
+        compressor
+    }
+}
+
+async fn compress_data(data: Vec<u8>, compressor: Compressor) -> anyhow::Result<Vec<u8>> {
+    async fn read_all(mut reader: impl AsyncRead + Unpin) -> anyhow::Result<Vec<u8>> {
+        let mut data = Vec::new();
+        reader.read_to_end(&mut data).await?;
+        Ok(data)
+    }
+
+    match compressor {
+        Compressor::Zstd => read_all(ZstdEncoder::new(Cursor::new(data))).await,
+        Compressor::Deflate => read_all(DeflateEncoder::new(Cursor::new(data))).await,
+        Compressor::Brotli => read_all(BrotliEncoder::new(Cursor::new(data))).await,
+    }
+}
+
 pub struct REClientBuilder;
 
 impl REClientBuilder {
@@ -900,6 +953,7 @@ impl REClientBuilder {
                 max_total_batch_size: DEFAULT_MAX_TOTAL_BATCH_SIZE,
                 max_cas_blob_size_bytes: None,
                 supported_compressors: Vec::new(),
+                supported_batch_update_compressors: Vec::new(),
                 execution_priority_ranges: Vec::new(),
                 action_cache_update_enabled: None,
                 execution_enabled: None,
@@ -920,25 +974,13 @@ impl REClientBuilder {
             ));
         }
 
-        // Choose a ByteStream compressor
-        let bystream_compressor = if capabilities
-            .supported_compressors
-            .contains(&Compressor::Zstd)
-        {
-            Some(Compressor::Zstd)
-        } else if capabilities
-            .supported_compressors
-            .contains(&Compressor::Brotli)
-        {
-            Some(Compressor::Brotli)
-        } else if capabilities
-            .supported_compressors
-            .contains(&Compressor::Deflate)
-        {
-            Some(Compressor::Deflate)
-        } else {
-            None
-        };
+        // Choose compressors for ByteStream and inlined batch uploads.
+        let bystream_compressor = select_preferred_compressor(&capabilities.supported_compressors);
+        let batch_update_compressor =
+            select_preferred_compressor(&capabilities.supported_batch_update_compressors);
+        let remote_cache_compression_threshold = opts
+            .remote_cache_compression_threshold
+            .unwrap_or(DEFAULT_REMOTE_CACHE_COMPRESSION_THRESHOLD);
 
         tracing::info!(
             max_total_batch_size = capabilities.max_total_batch_size,
@@ -995,6 +1037,7 @@ impl REClientBuilder {
                 batch_read_zstd: capabilities
                     .supported_compressors
                     .contains(&Compressor::Zstd),
+                remote_cache_compression_threshold,
                 retries,
                 retry_max_delay_ms,
                 grpc_request_timeout,
@@ -1004,6 +1047,7 @@ impl REClientBuilder {
             capabilities,
             names,
             bystream_compressor,
+            batch_update_compressor,
         ))
     }
 
@@ -1016,6 +1060,16 @@ impl REClientBuilder {
         let supported_compressors = if let Some(cache_cap) = &resp.cache_capabilities {
             cache_cap
                 .supported_compressors
+                .iter()
+                .copied()
+                .filter_map(Compressor::from_grpc)
+                .collect()
+        } else {
+            Vec::new()
+        };
+        let supported_batch_update_compressors = if let Some(cache_cap) = &resp.cache_capabilities {
+            cache_cap
+                .supported_batch_update_compressors
                 .iter()
                 .copied()
                 .filter_map(Compressor::from_grpc)
@@ -1041,6 +1095,7 @@ impl REClientBuilder {
 
         RECapabilities {
             max_total_batch_size,
+            supported_batch_update_compressors,
             max_cas_blob_size_bytes: resp.cache_capabilities.as_ref().and_then(|cache_cap| {
                 let size = cache_cap.max_cas_blob_size_bytes;
                 if size > 0 { Some(size) } else { None }
@@ -1315,6 +1370,208 @@ impl FindMissingCache {
     }
 }
 
+struct ActiveTransferState<T> {
+    sender: tokio::sync::watch::Sender<Option<Result<Arc<T>, String>>>,
+    receiver: tokio::sync::watch::Receiver<Option<Result<Arc<T>, String>>>,
+}
+
+impl<T> ActiveTransferState<T> {
+    fn new() -> Self {
+        let (sender, receiver) = tokio::sync::watch::channel(None);
+        Self { sender, receiver }
+    }
+}
+
+struct ActiveTransferRegistry<T> {
+    active: Mutex<HashMap<TDigest, Arc<ActiveTransferState<T>>>>,
+}
+
+impl<T> ActiveTransferRegistry<T> {
+    fn new() -> Self {
+        Self {
+            active: Mutex::new(HashMap::new()),
+        }
+    }
+
+    // Only coalesce work while a same-digest ByteStream transfer is active.
+    // Completed transfers are removed immediately; this is not a cache.
+    fn enter(&self, digest: TDigest) -> ActiveTransfer<'_, T> {
+        let mut active = self.active.lock().unwrap();
+        if let Some(state) = active.get(&digest) {
+            return ActiveTransfer::Follower(state.dupe());
+        }
+
+        let state = Arc::new(ActiveTransferState::new());
+        active.insert(digest.clone(), state.dupe());
+        ActiveTransfer::Leader(ActiveTransferLeader {
+            registry: self,
+            digest,
+            state,
+            completed: false,
+        })
+    }
+
+    async fn wait(state: Arc<ActiveTransferState<T>>) -> anyhow::Result<Arc<T>> {
+        let mut receiver = state.receiver.clone();
+        loop {
+            if let Some(result) = receiver.borrow().clone() {
+                return result.map_err(|err| anyhow::anyhow!(err));
+            }
+            receiver
+                .changed()
+                .await
+                .context("active transfer completed without a result")?;
+        }
+    }
+
+    fn complete(
+        &self,
+        digest: &TDigest,
+        state: &Arc<ActiveTransferState<T>>,
+        result: Result<Arc<T>, String>,
+    ) {
+        let _unused = state.sender.send(Some(result));
+        let mut active = self.active.lock().unwrap();
+        if active
+            .get(digest)
+            .is_some_and(|active_state| Arc::ptr_eq(active_state, state))
+        {
+            active.remove(digest);
+        }
+    }
+}
+
+enum ActiveTransfer<'a, T> {
+    Leader(ActiveTransferLeader<'a, T>),
+    Follower(Arc<ActiveTransferState<T>>),
+}
+
+struct ActiveTransferLeader<'a, T> {
+    registry: &'a ActiveTransferRegistry<T>,
+    digest: TDigest,
+    state: Arc<ActiveTransferState<T>>,
+    completed: bool,
+}
+
+impl<T> ActiveTransferLeader<'_, T> {
+    fn finish(mut self, result: anyhow::Result<T>) -> anyhow::Result<Arc<T>> {
+        self.completed = true;
+        match result {
+            Ok(value) => {
+                let value = Arc::new(value);
+                self.registry
+                    .complete(&self.digest, &self.state, Ok(value.dupe()));
+                Ok(value)
+            }
+            Err(err) => {
+                let err = format!("{err:#}");
+                self.registry
+                    .complete(&self.digest, &self.state, Err(err.clone()));
+                Err(anyhow::anyhow!(err))
+            }
+        }
+    }
+}
+
+impl<T> Drop for ActiveTransferLeader<'_, T> {
+    fn drop(&mut self) {
+        if !self.completed {
+            self.registry.complete(
+                &self.digest,
+                &self.state,
+                Err("active transfer was cancelled before completion".to_owned()),
+            );
+        }
+    }
+}
+
+enum ActiveDownloadResult {
+    Bytes(Vec<u8>),
+    File(PathBuf),
+}
+
+fn download_output_options(is_executable: bool) -> OpenOptions {
+    let mut opts = OpenOptions::new();
+    opts.read(true).write(true).create_new(true);
+    #[cfg(unix)]
+    {
+        if is_executable {
+            opts.mode(0o755);
+        } else {
+            opts.mode(0o644);
+        }
+    }
+    opts
+}
+
+async fn read_active_download_file(path: &PathBuf) -> anyhow::Result<Vec<u8>> {
+    let mut file = tokio::fs::File::open(path)
+        .await
+        .with_context(|| format!("Error opening active download source {}", path.display()))?;
+    let mut data = Vec::new();
+    file.read_to_end(&mut data)
+        .await
+        .with_context(|| format!("Error reading active download source {}", path.display()))?;
+    Ok(data)
+}
+
+async fn active_download_result_to_bytes(result: &ActiveDownloadResult) -> anyhow::Result<Vec<u8>> {
+    match result {
+        ActiveDownloadResult::Bytes(data) => Ok(data.clone()),
+        ActiveDownloadResult::File(path) => read_active_download_file(path).await,
+    }
+}
+
+async fn active_download_result_into_bytes(
+    result: Arc<ActiveDownloadResult>,
+) -> anyhow::Result<Vec<u8>> {
+    match Arc::try_unwrap(result) {
+        Ok(ActiveDownloadResult::Bytes(data)) => Ok(data),
+        Ok(ActiveDownloadResult::File(path)) => read_active_download_file(&path).await,
+        Err(result) => active_download_result_to_bytes(&result).await,
+    }
+}
+
+async fn write_active_download_result_to_file(
+    result: &ActiveDownloadResult,
+    output_path: &str,
+    is_executable: bool,
+) -> anyhow::Result<()> {
+    match result {
+        ActiveDownloadResult::File(source_path) if source_path == &PathBuf::from(output_path) => {
+            Ok(())
+        }
+        ActiveDownloadResult::Bytes(data) => {
+            let mut file = download_output_options(is_executable)
+                .open(output_path)
+                .await
+                .context("Error opening")?;
+            file.write_all(data)
+                .await
+                .with_context(|| format!("Error writing active download to {output_path}"))?;
+            file.flush().await.context("Error flushing")?;
+            Ok(())
+        }
+        ActiveDownloadResult::File(source_path) => {
+            let mut source = tokio::fs::File::open(source_path).await.with_context(|| {
+                format!(
+                    "Error opening active download source {}",
+                    source_path.display()
+                )
+            })?;
+            let mut file = download_output_options(is_executable)
+                .open(output_path)
+                .await
+                .context("Error opening")?;
+            tokio::io::copy(&mut source, &mut file)
+                .await
+                .with_context(|| format!("Error copying active download to {output_path}"))?;
+            file.flush().await.context("Error flushing")?;
+            Ok(())
+        }
+    }
+}
+
 pub struct REClient {
     runtime_opts: RERuntimeOpts,
     grpc_clients: Arc<GRPCClients>,
@@ -1323,6 +1580,9 @@ pub struct REClient {
     // buck2 calls find_missing for same blobs
     find_missing_cache: Mutex<FindMissingCache>,
     bystream_compressor: Option<Compressor>,
+    batch_update_compressor: Option<Compressor>,
+    active_uploads: ActiveTransferRegistry<()>,
+    active_downloads: ActiveTransferRegistry<ActiveDownloadResult>,
 }
 
 impl Drop for REClient {
@@ -1377,7 +1637,7 @@ impl BatchUploadReqAggregator {
 
         self.curr_request_size += size_in_bytes;
 
-        if self.curr_request_size >= self.max_msg_size {
+        if self.curr_request_size > self.max_msg_size {
             self.requests.push(std::mem::take(&mut self.curr_req));
             self.curr_request_size = size_in_bytes;
         }
@@ -1922,6 +2182,7 @@ impl REClient {
         capabilities: RECapabilities,
         names: BlobNames,
         bystream_compressor: Option<Compressor>,
+        batch_update_compressor: Option<Compressor>,
     ) -> Self {
         let cas_ttl_secs = runtime_opts.cas_ttl_secs;
         REClient {
@@ -1935,6 +2196,9 @@ impl REClient {
                 last_check: Instant::now(),
             }),
             bystream_compressor,
+            batch_update_compressor,
+            active_uploads: ActiveTransferRegistry::new(),
+            active_downloads: ActiveTransferRegistry::new(),
         }
     }
 
@@ -2125,8 +2389,11 @@ impl REClient {
                 &self.names,
                 request,
                 self.bystream_compressor,
+                self.batch_update_compressor,
                 self.capabilities.max_total_batch_size,
+                self.runtime_opts.remote_cache_compression_threshold,
                 self.runtime_opts.max_concurrent_uploads_per_action,
+                &self.active_uploads,
                 |re_request| {
                     let metadata = metadata.clone();
                     async move {
@@ -2241,6 +2508,7 @@ impl REClient {
                 request,
                 self.bystream_compressor,
                 self.capabilities.max_total_batch_size,
+                &self.active_downloads,
                 |re_request| {
                     let metadata = metadata.clone();
                     async move {
@@ -2883,6 +3151,7 @@ async fn download_impl<Byt, BytRet, Cas, RetryFut>(
     request: DownloadRequest,
     bystream_compressor: Option<Compressor>,
     max_total_batch_size: usize,
+    active_downloads: &ActiveTransferRegistry<ActiveDownloadResult>,
     cas_f: impl Fn(BatchReadBlobsRequest) -> Cas,
     bystream_fut: impl Fn(ReadRequest) -> Byt + Sync + Send + Copy,
     bystream_retry_hook: impl Fn() -> RetryFut + Copy,
@@ -2901,9 +3170,15 @@ where
     let retries = opts.retries;
     let retry_max_delay = Duration::from_millis(opts.retry_max_delay_ms);
     let bystream_progress_timeout = opts.bytestream_progress_timeout;
+    let remote_cache_compression_threshold = opts.remote_cache_compression_threshold;
 
     let bystream_reader = |digest: TDigest, read_offset: i64| async move {
-        let resource_name = names.read_resource(bystream_compressor, &digest)?;
+        let compressor = compression_for_blob(
+            bystream_compressor,
+            digest.size_in_bytes,
+            remote_cache_compression_threshold,
+        );
+        let resource_name = names.read_resource(compressor, &digest)?;
 
         bystream_fut(ReadRequest {
             resource_name: resource_name.clone(),
@@ -2916,7 +3191,8 @@ where
             let blob_reader = StreamReader::new(
                 p.map(|r| r.map(|rr| Cursor::new(rr.data)).map_err(io::Error::other)),
             );
-            let reader: Pin<Box<dyn AsyncRead + Unpin + Send>> = match bystream_compressor {
+            // Wrap the blob reader in a compression reader
+            let reader: Pin<Box<dyn AsyncRead + Unpin + Send>> = match compressor {
                 None => Pin::new(Box::new(blob_reader)),
                 Some(Compressor::Zstd) => {
                     let mut decoder = ZstdDecoder::new(blob_reader);
@@ -2965,19 +3241,21 @@ where
         let mut curr_size = 0;
         let mut curr_digests = vec![];
         for digest in digests.into_iter().map(tdigest_to) {
-            if digest.size_bytes as usize >= max_total_batch_size {
+            if digest.size_bytes as usize > max_total_batch_size {
                 // digest is too big to download in a BatchReadBlobsRequest
                 // need to use the bytstream api
                 continue;
             }
-            curr_size += digest.size_bytes;
-            if curr_size >= max_total_batch_size as i64 {
+            let would_exceed = curr_size + digest.size_bytes > max_total_batch_size as i64;
+            if !curr_digests.is_empty() && would_exceed {
                 requests.push(names.batch_read_blobs(
                     digest_function,
                     std::mem::take(&mut curr_digests),
                     acceptable_compressors.clone(),
                 ));
                 curr_size = digest.size_bytes;
+            } else {
+                curr_size += digest.size_bytes;
             }
             curr_digests.push(digest.clone());
         }
@@ -3034,71 +3312,102 @@ where
 
     let mut inlined_blobs = vec![];
     for digest in inlined_digests {
-        let data = if digest.size_in_bytes as usize >= max_total_batch_size {
-            let mut accum = vec![];
-            let restart_from_zero = bystream_compressor.is_some();
-            let mut retry_attempt = 0usize;
-            let mut next_delay = Duration::from_millis(GRPC_RETRY_INITIAL_DELAY_MILLIS);
-            loop {
-                if restart_from_zero {
-                    accum.clear();
+        let data = if digest.size_in_bytes as usize > max_total_batch_size {
+            match active_downloads.enter(digest.clone()) {
+                ActiveTransfer::Follower(state) => {
+                    let result = ActiveTransferRegistry::wait(state).await?;
+                    let data = active_download_result_to_bytes(&result).await?;
+                    validate_downloaded_blob(&digest, &data, hash_function(&digest))?;
+                    data
                 }
-                let read_offset = if restart_from_zero {
-                    0
-                } else {
-                    i64::try_from(accum.len()).with_context(|| {
+                ActiveTransfer::Leader(leader) => {
+                    let result = async {
+                        let mut accum = vec![];
+                        let restart_from_zero = compression_for_blob(
+                            bystream_compressor,
+                            digest.size_in_bytes,
+                            remote_cache_compression_threshold,
+                        )
+                        .is_some();
+                        let mut retry_attempt = 0usize;
+                        let mut next_delay = Duration::from_millis(GRPC_RETRY_INITIAL_DELAY_MILLIS);
+                        let data = loop {
+                            if restart_from_zero {
+                                accum.clear();
+                            }
+                            let read_offset = if restart_from_zero {
+                                0
+                            } else {
+                                i64::try_from(accum.len()).with_context(|| {
                         format!("Downloaded blob is too large to resume on this platform: {digest}")
                     })?
-                };
+                            };
 
-                let read_result: anyhow::Result<()> = async {
-                    let mut reader = bystream_reader(digest.clone(), read_offset).await?;
-                    let mut buffer = vec![0u8; 64 * 1024];
-                    loop {
-                        let read_bytes = read_with_progress_timeout(
-                            &mut reader,
-                            &mut buffer,
-                            bystream_progress_timeout,
-                        )
-                        .await
-                        .with_context(|| format!("Error reading chunk of: {digest}"))?;
-                        if read_bytes == 0 {
-                            break;
-                        }
-                        accum.extend_from_slice(&buffer[..read_bytes]);
-                    }
-                    anyhow::Ok(())
-                }
-                .await;
+                            let read_result: anyhow::Result<()> = async {
+                                let mut reader =
+                                    bystream_reader(digest.clone(), read_offset).await?;
+                                let mut buffer = vec![0u8; 64 * 1024];
+                                loop {
+                                    let read_bytes = read_with_progress_timeout(
+                                        &mut reader,
+                                        &mut buffer,
+                                        bystream_progress_timeout,
+                                    )
+                                    .await
+                                    .with_context(|| format!("Error reading chunk of: {digest}"))?;
+                                    if read_bytes == 0 {
+                                        break;
+                                    }
+                                    accum.extend_from_slice(&buffer[..read_bytes]);
+                                }
+                                anyhow::Ok(())
+                            }
+                            .await;
 
-                match read_result {
-                    Ok(()) => {
-                        validate_downloaded_blob(&digest, &accum, hash_function(&digest))?;
-                        break accum;
+                            match read_result {
+                                Ok(()) => {
+                                    validate_downloaded_blob(
+                                        &digest,
+                                        &accum,
+                                        hash_function(&digest),
+                                    )?;
+                                    break accum;
+                                }
+                                Err(err)
+                                    if retry_attempt < retries && is_retryable_grpc_error(&err) =>
+                                {
+                                    if is_broken_connection_error(&err) {
+                                        bystream_retry_hook().await;
+                                    }
+                                    let delay = grpc_error_retry_delay(&err)
+                                        .map(|delay| std::cmp::min(delay, retry_max_delay))
+                                        .unwrap_or_else(|| jittered_retry_delay(next_delay));
+                                    tracing::debug!(
+                                        digest = %digest,
+                                        retry_attempt = retry_attempt + 1,
+                                        retries,
+                                        read_offset,
+                                        delay_ms = delay.as_millis(),
+                                        "Retrying ByteStream read"
+                                    );
+                                    tokio::time::sleep(delay).await;
+                                    retry_attempt += 1;
+                                    next_delay = std::cmp::min(
+                                        next_delay.saturating_mul(2),
+                                        retry_max_delay,
+                                    );
+                                }
+                                Err(err) => {
+                                    return Err(normalize_re_error(err)
+                                        .context(format!("Error downloading digest `{digest}`")));
+                                }
+                            }
+                        };
+                        anyhow::Ok(data)
                     }
-                    Err(err) if retry_attempt < retries && is_retryable_grpc_error(&err) => {
-                        if is_broken_connection_error(&err) {
-                            bystream_retry_hook().await;
-                        }
-                        let delay = grpc_error_retry_delay(&err)
-                            .map(|delay| std::cmp::min(delay, retry_max_delay))
-                            .unwrap_or_else(|| jittered_retry_delay(next_delay));
-                        tracing::debug!(
-                            digest = %digest,
-                            retry_attempt = retry_attempt + 1,
-                            retries,
-                            read_offset,
-                            delay_ms = delay.as_millis(),
-                            "Retrying ByteStream read"
-                        );
-                        tokio::time::sleep(delay).await;
-                        retry_attempt += 1;
-                        next_delay = std::cmp::min(next_delay.saturating_mul(2), retry_max_delay);
-                    }
-                    Err(err) => {
-                        return Err(normalize_re_error(err)
-                            .context(format!("Error downloading digest `{digest}`")));
-                    }
+                    .await;
+                    let result = leader.finish(result.map(ActiveDownloadResult::Bytes))?;
+                    active_download_result_into_bytes(result).await?
                 }
             }
         } else {
@@ -3112,33 +3421,42 @@ where
     }
 
     let writes = file_digests.iter().map(|req| async {
-        let mut opts = OpenOptions::new();
-        opts.read(true).write(true).create(true).truncate(true);
-        #[cfg(unix)]
-        {
-            if req.is_executable {
-                opts.mode(0o755);
-            } else {
-                opts.mode(0o644);
-            }
-        }
-
-        retry(|| async {
-            let mut file = opts
-                .open(&req.named_digest.name)
-                .await
-                .context("Error opening")?;
-
+        let fut = async {
             // If the data is small enough to be transferred in a batch
             // blob update, write it all at once to the file. Otherwise, it'll
             // be streamed in chunks as the remote responds.
-            if req.named_digest.digest.size_in_bytes < max_total_batch_size as i64 {
+            if req.named_digest.digest.size_in_bytes <= max_total_batch_size as i64 {
                 let data = get(&req.named_digest.digest)?;
-                file.write_all(&data)
-                    .await
-                    .with_context(|| format!("Error writing: {}", req.named_digest.digest))?;
-            } else {
-                let restart_from_zero = bystream_compressor.is_some();
+                write_active_download_result_to_file(
+                    &ActiveDownloadResult::Bytes(data),
+                    &req.named_digest.name,
+                    req.is_executable,
+                )
+                .await?;
+                return anyhow::Ok(());
+            }
+            match active_downloads.enter(req.named_digest.digest.clone()) {
+                ActiveTransfer::Follower(state) => {
+                    let result = ActiveTransferRegistry::wait(state).await?;
+                    write_active_download_result_to_file(
+                        &result,
+                        &req.named_digest.name,
+                        req.is_executable,
+                    )
+                    .await?;
+                }
+                ActiveTransfer::Leader(leader) => {
+                    let result = async {
+                        let mut file = download_output_options(req.is_executable)
+                            .open(&req.named_digest.name)
+                            .await
+                            .context("Error opening")?;
+                let restart_from_zero = compression_for_blob(
+                    bystream_compressor,
+                    req.named_digest.digest.size_in_bytes,
+                    remote_cache_compression_threshold,
+                )
+                .is_some();
                 let mut hash_validators = BlobHashValidators::new(
                     &req.named_digest.digest.hash,
                     hash_function(&req.named_digest.digest),
@@ -3236,12 +3554,18 @@ where
                 }
                 validate_downloaded_blob_size(&req.named_digest.digest, copied_bytes)?;
                 hash_validators.finish(&req.named_digest.digest)?;
+                        file.flush().await.context("Error flushing")?;
+                        anyhow::Ok(ActiveDownloadResult::File(PathBuf::from(
+                            req.named_digest.name.clone(),
+                        )))
+                    }
+                    .await;
+                    leader.finish(result)?;
+                }
             }
-            file.flush().await.context("Error flushing")?;
             anyhow::Ok(())
-        })
-        .await
-        .with_context(|| {
+        };
+        fut.await.with_context(|| {
             format!(
                 "Error downloading digest `{}` to `{}`",
                 req.named_digest.digest, req.named_digest.name,
@@ -3379,12 +3703,42 @@ where
     Ok(())
 }
 
+async fn send_batch_update_blobs<Cas>(
+    request: BatchUpdateBlobsRequest,
+    cas_f: impl Fn(BatchUpdateBlobsRequest) -> Cas + Sync + Send + Copy,
+) -> anyhow::Result<Vec<String>>
+where
+    Cas: Future<Output = anyhow::Result<BatchUpdateBlobsResponse>> + Send,
+{
+    if request.requests.is_empty() {
+        return Ok(Vec::new());
+    }
+
+    let blob_hashes = request
+        .requests
+        .iter()
+        .map(|x| x.digest.as_ref().unwrap().hash.clone())
+        .collect::<Vec<String>>();
+    let requested_digests = request
+        .requests
+        .iter()
+        .map(|x| x.digest.as_ref().unwrap().clone())
+        .collect::<Vec<_>>();
+
+    let response = cas_f(request).await?;
+    validate_batch_update_blobs_response(&requested_digests, &response)?;
+    Ok(blob_hashes)
+}
+
 async fn upload_impl<Byt, Cas>(
     names: &BlobNames,
     request: UploadRequest,
     bystream_compressor: Option<Compressor>,
+    batch_update_compressor: Option<Compressor>,
     max_total_batch_size: usize,
+    remote_cache_compression_threshold: usize,
     max_concurrent_uploads: Option<usize>,
+    active_uploads: &ActiveTransferRegistry<()>,
     cas_f: impl Fn(BatchUpdateBlobsRequest) -> Cas + Sync + Send + Copy,
     bystream_fut: impl Fn(ReceiverStream<WriteRequest>) -> Byt + Sync + Send + Copy,
 ) -> anyhow::Result<UploadResponse>
@@ -3403,8 +3757,9 @@ where
     let bystream_fut = |resource_name: String,
                         size_in_bytes: i64,
                         reader: Box<dyn AsyncBufRead + Unpin + Send>,
-                        expected_digest: TDigest| async move {
-        let validator = if bystream_compressor.is_none() {
+                        expected_digest: TDigest,
+                        blob_compressor: Option<Compressor>| async move {
+        let validator = if blob_compressor.is_none() {
             let hash_function = names
                 .digest_function_of(&expected_digest)
                 .map(DigestFunction::to_grpc);
@@ -3412,7 +3767,7 @@ where
         } else {
             None
         };
-        let reader: Pin<Box<dyn AsyncRead + Unpin + Send>> = match bystream_compressor {
+        let reader: Pin<Box<dyn AsyncRead + Unpin + Send>> = match blob_compressor {
             None => Pin::new(Box::new(reader)),
             Some(Compressor::Zstd) => Pin::new(Box::new(ZstdEncoder::new(reader))),
             Some(Compressor::Deflate) => Pin::new(Box::new(DeflateEncoder::new(reader))),
@@ -3438,25 +3793,51 @@ where
         if size == 0 {
             continue;
         }
-        if size < max_total_batch_size as i64 {
+        if size <= max_total_batch_size as i64 {
             batched_blob_updates.push(BatchUploadRequest::Blob(blob));
             continue;
         }
 
-        let resource_name = names.write_resource(bystream_compressor, &blob.digest)?;
+        let blob_compressor = compression_for_blob(
+            bystream_compressor,
+            size,
+            remote_cache_compression_threshold,
+        );
+        let resource_name = names.write_resource(blob_compressor, &blob.digest)?;
         let data = prost::bytes::Bytes::from(blob.blob);
+        let digest = blob.digest;
+        let active_upload = active_uploads.enter(digest.clone());
         let fut = async move {
-            retry(|| async {
-                bystream_fut(
-                    resource_name.clone(),
-                    size,
-                    Box::new(Cursor::new(data.clone())),
-                    blob.digest.clone(),
-                )
-                .await?;
-                Ok(vec![hash.clone()])
-            })
-            .await
+            match active_upload {
+                ActiveTransfer::Leader(leader) => {
+                    let result = retry(|| async {
+                        bystream_fut(
+                            resource_name.clone(),
+                            size,
+                            Box::new(Cursor::new(data.clone())),
+                            digest.clone(),
+                            blob_compressor,
+                        )
+                        .await?;
+                        Ok(())
+                    })
+                    .await;
+                    leader.finish(result)?;
+                }
+                ActiveTransfer::Follower(state) => {
+                    if blob_compressor.is_none() {
+                        validate_upload_blob(
+                            &digest,
+                            &data,
+                            names
+                                .digest_function_of(&digest)
+                                .map(DigestFunction::to_grpc),
+                        )?;
+                    }
+                    ActiveTransferRegistry::wait(state).await?;
+                }
+            }
+            Ok(vec![hash])
         };
         upload_futures.push(Box::pin(fut));
     }
@@ -3470,28 +3851,47 @@ where
             continue;
         }
         let file_digest = file.digest.clone();
-        if size < max_total_batch_size as i64 {
+        if size <= max_total_batch_size as i64 {
             batched_blob_updates.push(BatchUploadRequest::File(file));
             continue;
         }
-        let resource_name = names.write_resource(bystream_compressor, &file.digest)?;
+        let blob_compressor = compression_for_blob(
+            bystream_compressor,
+            size,
+            remote_cache_compression_threshold,
+        );
+        let resource_name = names.write_resource(blob_compressor, &file.digest)?;
+        let active_upload = active_uploads.enter(file_digest.clone());
 
         let fut = async move {
-            retry(|| async {
-                let file = tokio::fs::File::open(&name)
-                    .await
-                    .with_context(|| format!("Opening `{name}` for reading failed"))?;
+            match active_upload {
+                ActiveTransfer::Leader(leader) => {
+                    let result = retry(|| async {
+                        let file = tokio::fs::File::open(&name)
+                            .await
+                            .with_context(|| format!("Opening `{name}` for reading failed"))?;
 
-                bystream_fut(
-                    resource_name.clone(),
-                    size,
-                    Box::new(BufReader::new(file)),
-                    file_digest.clone(),
-                )
-                .await?;
-                Ok(vec![hash.clone()])
-            })
-            .await
+                        bystream_fut(
+                            resource_name.clone(),
+                            size,
+                            Box::new(BufReader::new(file)),
+                            file_digest.clone(),
+                            blob_compressor,
+                        )
+                        .await
+                    })
+                    .await
+                    .map(|_| ());
+                    leader.finish(result)?;
+                }
+                ActiveTransfer::Follower(state) => {
+                    tokio::fs::metadata(&name)
+                        .await
+                        .with_context(|| format!("Opening `{name}` for reading failed"))?;
+                    ActiveTransferRegistry::wait(state).await?;
+                }
+            }
+            Ok(vec![hash])
         };
         upload_futures.push(Box::pin(fut));
     }
@@ -3514,22 +3914,23 @@ where
         });
     for (digest_function, batch) in batches {
         let fut = async move {
-            let mut re_request = names.batch_update_blobs(digest_function, vec![]);
+            let new_request = || names.batch_update_blobs(digest_function, vec![]);
+            let mut re_request = new_request();
+            let mut request_size = 0usize;
+            let mut blob_hashes = Vec::new();
             for blob in batch {
-                match blob {
+                let (digest, data) = match blob {
                     BatchUploadRequest::Blob(blob) => {
+                        let digest = blob.digest;
+                        let data = blob.blob;
                         validate_upload_blob(
-                            &blob.digest,
-                            &blob.blob,
+                            &digest,
+                            &data,
                             names
-                                .digest_function_of(&blob.digest)
+                                .digest_function_of(&digest)
                                 .map(DigestFunction::to_grpc),
                         )?;
-                        re_request.requests.push(Request {
-                            digest: Some(tdigest_to(&blob.digest)),
-                            data: blob.blob.clone(),
-                            compressor: compressor::Value::Identity as i32,
-                        });
+                        (digest, data)
                     }
                     BatchUploadRequest::File(file) => {
                         // These should be small files, so no need to use a buffered reader.
@@ -3545,28 +3946,39 @@ where
                                 .digest_function_of(&file.digest)
                                 .map(DigestFunction::to_grpc),
                         )?;
-
-                        re_request.requests.push(Request {
-                            digest: Some(tdigest_to(&file.digest)),
-                            data,
-                            compressor: compressor::Value::Identity as i32,
-                        });
+                        (file.digest, data)
                     }
+                };
+                let blob_compressor = compression_for_blob(
+                    batch_update_compressor,
+                    digest.size_in_bytes,
+                    remote_cache_compression_threshold,
+                );
+                let data = if let Some(compressor) = blob_compressor {
+                    compress_data(data, compressor).await.with_context(|| {
+                        format!("Failed to compress BatchUpdateBlobs request for `{digest}`")
+                    })?
+                } else {
+                    data
+                };
+                let additional_size = data.len();
+                if !re_request.requests.is_empty()
+                    && request_size + additional_size > max_total_batch_size
+                {
+                    blob_hashes.extend(send_batch_update_blobs(re_request, cas_f).await?);
+                    re_request = new_request();
+                    request_size = 0;
                 }
+                re_request.requests.push(Request {
+                    digest: Some(tdigest_to(&digest)),
+                    data,
+                    compressor: blob_compressor
+                        .map(|compressor| compressor.as_grpc())
+                        .unwrap_or(compressor::Value::Identity as i32),
+                });
+                request_size += additional_size;
             }
-            let blob_hashes = re_request
-                .requests
-                .iter()
-                .map(|x| x.digest.as_ref().unwrap().hash.clone())
-                .collect::<Vec<String>>();
-            let requested_digests = re_request
-                .requests
-                .iter()
-                .map(|x| x.digest.as_ref().unwrap().clone())
-                .collect::<Vec<_>>();
-
-            let response = cas_f(re_request).await?;
-            validate_batch_update_blobs_response(&requested_digests, &response)?;
+            blob_hashes.extend(send_batch_update_blobs(re_request, cas_f).await?);
             Ok(blob_hashes)
         };
         upload_futures.push(Box::pin(fut));
@@ -3722,6 +4134,34 @@ mod tests {
     use re_grpc_proto::build::bazel::remote::execution::v2::batch_update_blobs_response;
 
     use super::*;
+
+    async fn upload_impl<Byt, Cas>(
+        names: &BlobNames,
+        request: UploadRequest,
+        bystream_compressor: Option<Compressor>,
+        max_total_batch_size: usize,
+        max_concurrent_uploads: Option<usize>,
+        cas_f: impl Fn(BatchUpdateBlobsRequest) -> Cas + Sync + Send + Copy,
+        bystream_fut: impl Fn(ReceiverStream<WriteRequest>) -> Byt + Sync + Send + Copy,
+    ) -> anyhow::Result<UploadResponse>
+    where
+        Cas: Future<Output = anyhow::Result<BatchUpdateBlobsResponse>> + Send,
+        Byt: Future<Output = anyhow::Result<WriteResponse>> + Send,
+    {
+        super::upload_impl(
+            names,
+            request,
+            bystream_compressor,
+            None,
+            max_total_batch_size,
+            DEFAULT_REMOTE_CACHE_COMPRESSION_THRESHOLD,
+            max_concurrent_uploads,
+            &ActiveTransferRegistry::new(),
+            cas_f,
+            bystream_fut,
+        )
+        .await
+    }
 
     const OP: &str = "operations/action-1";
 
@@ -4279,6 +4719,7 @@ mod tests {
             cas_ttl_secs: 0,
             find_missing_blobs_batch_size: 100,
             batch_read_zstd: false,
+            remote_cache_compression_threshold: DEFAULT_REMOTE_CACHE_COMPRESSION_THRESHOLD,
             retries: DEFAULT_RETRIES,
             retry_max_delay_ms: DEFAULT_RETRY_MAX_DELAY_MILLIS,
             grpc_request_timeout: Duration::from_secs(DEFAULT_GRPC_REQUEST_TIMEOUT_SECS),
@@ -4648,6 +5089,7 @@ mod tests {
             req,
             None,
             10000,
+            &ActiveTransferRegistry::new(),
             |req| {
                 let res = res.clone();
                 let digest1 = digest1.clone();
@@ -4749,7 +5191,8 @@ mod tests {
             &BlobNames::sha256(None),
             req,
             None,
-            10, // kept small to simulate a large file download
+            10,
+            &ActiveTransferRegistry::new(), // kept small to simulate a large file download
             |req| {
                 let res = res.clone();
                 let digest1 = digest1.clone();
@@ -4828,6 +5271,7 @@ mod tests {
             req,
             None,
             100000,
+            &ActiveTransferRegistry::new(),
             |req| {
                 let res = res.clone();
                 let digest1 = digest1.clone();
@@ -4889,6 +5333,7 @@ mod tests {
             req,
             None,
             7,
+            &ActiveTransferRegistry::new(),
             |req| {
                 counter.fetch_add(1, Ordering::Relaxed);
                 let res = BatchReadBlobsResponse {
@@ -4954,7 +5399,8 @@ mod tests {
             &BlobNames::sha256(None),
             req,
             None,
-            10, // intentionally small value to keep data in the test blobs small
+            10,
+            &ActiveTransferRegistry::new(), // intentionally small value to keep data in the test blobs small
             |req| {
                 let res = res.clone();
                 let digest1 = digest1.clone();
@@ -5010,6 +5456,7 @@ mod tests {
             req,
             None,
             100000,
+            &ActiveTransferRegistry::new(),
             |req| {
                 let res = res.clone();
                 async move {
@@ -5055,6 +5502,7 @@ mod tests {
             req,
             None,
             100000,
+            &ActiveTransferRegistry::new(),
             |_req| {
                 let res = res.clone();
                 async move { Ok(res) }
@@ -5103,6 +5551,7 @@ mod tests {
             req,
             None,
             10,
+            &ActiveTransferRegistry::new(),
             |_req| async { Ok(BatchReadBlobsResponse { responses: vec![] }) },
             |req| {
                 let read_response = read_response.clone();
@@ -5149,6 +5598,7 @@ mod tests {
             req,
             None,
             100000,
+            &ActiveTransferRegistry::new(),
             |_req| {
                 let res = res.clone();
                 async move { Ok(res) }
@@ -5201,6 +5651,7 @@ mod tests {
             req,
             None,
             10,
+            &ActiveTransferRegistry::new(),
             |_req| async { Ok(BatchReadBlobsResponse { responses: vec![] }) },
             |req| {
                 let read_response = read_response.clone();
@@ -5240,6 +5691,7 @@ mod tests {
             req,
             None,
             0,
+            &ActiveTransferRegistry::new(),
             |_req| async { panic!("not called") },
             |req| async move {
                 assert_eq!(
@@ -5371,6 +5823,7 @@ mod tests {
             req,
             None,
             10000,
+            &ActiveTransferRegistry::new(),
             |req| {
                 let res = res.clone();
                 async move {
@@ -5388,6 +5841,96 @@ mod tests {
         .await?;
 
         assert_eq!(d_resp.inlined_blobs.unwrap()[0].blob, expected);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn test_upload_batch_compressed() -> anyhow::Result<()> {
+        let blob = vec![1u8; DEFAULT_REMOTE_CACHE_COMPRESSION_THRESHOLD + 1];
+        let digest = digest_for_test_data(&blob);
+
+        super::upload_impl(
+            &BlobNames::sha256(None),
+            UploadRequest {
+                inlined_blobs_with_digest: Some(vec![InlinedBlobWithDigest {
+                    blob: blob.clone(),
+                    digest: digest.clone(),
+                    ..Default::default()
+                }]),
+                ..Default::default()
+            },
+            None,
+            Some(Compressor::Zstd),
+            100000,
+            DEFAULT_REMOTE_CACHE_COMPRESSION_THRESHOLD,
+            None,
+            &ActiveTransferRegistry::new(),
+            |req| {
+                let digest = digest.clone();
+                let blob = blob.clone();
+                async move {
+                    assert_eq!(req.requests.len(), 1);
+                    assert_eq!(req.requests[0].compressor, compressor::Value::Zstd as i32);
+                    let decompressed = zstd_decompress_blob(&req.requests[0].data).await?;
+                    assert_eq!(decompressed, blob);
+                    Ok(BatchUpdateBlobsResponse {
+                        responses: vec![batch_update_blobs_response::Response {
+                            digest: Some(tdigest_to(&digest)),
+                            status: Some(Status::default()),
+                        }],
+                    })
+                }
+            },
+            |_req| async { panic!("A Bytestream upload should not be triggered") },
+        )
+        .await?;
+
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn test_upload_batch_compression_respects_threshold() -> anyhow::Result<()> {
+        let blob = vec![1u8; DEFAULT_REMOTE_CACHE_COMPRESSION_THRESHOLD - 1];
+        let digest = digest_for_test_data(&blob);
+
+        super::upload_impl(
+            &BlobNames::sha256(None),
+            UploadRequest {
+                inlined_blobs_with_digest: Some(vec![InlinedBlobWithDigest {
+                    blob: blob.clone(),
+                    digest: digest.clone(),
+                    ..Default::default()
+                }]),
+                ..Default::default()
+            },
+            None,
+            Some(Compressor::Zstd),
+            100000,
+            DEFAULT_REMOTE_CACHE_COMPRESSION_THRESHOLD,
+            None,
+            &ActiveTransferRegistry::new(),
+            |req| {
+                let digest = digest.clone();
+                let blob = blob.clone();
+                async move {
+                    assert_eq!(req.requests.len(), 1);
+                    assert_eq!(
+                        req.requests[0].compressor,
+                        compressor::Value::Identity as i32
+                    );
+                    assert_eq!(req.requests[0].data, blob);
+                    Ok(BatchUpdateBlobsResponse {
+                        responses: vec![batch_update_blobs_response::Response {
+                            digest: Some(tdigest_to(&digest)),
+                            status: Some(Status::default()),
+                        }],
+                    })
+                }
+            },
+            |_req| async { panic!("A Bytestream upload should not be triggered") },
+        )
+        .await?;
+
         Ok(())
     }
 
@@ -5898,12 +6441,15 @@ mod tests {
             ..Default::default()
         };
 
-        upload_impl(
+        super::upload_impl(
             &BlobNames::sha256(Some("instance")),
             req,
             Some(Compressor::Zstd),
-            1,
             None,
+            1,
+            0,
+            None,
+            &ActiveTransferRegistry::new(),
             |_req| async move {
                 panic!("Not called");
             },
@@ -6144,6 +6690,7 @@ mod tests {
             req,
             None,
             10,
+            &ActiveTransferRegistry::new(),
             |_req| async { Ok(BatchReadBlobsResponse { responses: vec![] }) },
             |req| {
                 let attempt = attempts.fetch_add(1, Ordering::Relaxed);
@@ -6184,6 +6731,242 @@ mod tests {
 
         Ok(())
     }
+
+    #[tokio::test]
+    async fn test_download_large_named_dedupes_concurrent_bytestream() -> anyhow::Result<()> {
+        let work = tempfile::tempdir()?;
+
+        let path1 = work.path().join("path1");
+        let path1 = path1.to_str().context("tempdir is not utf8")?;
+
+        let path2 = work.path().join("path2");
+        let path2 = path2.to_str().context("tempdir is not utf8")?;
+
+        let blob_data = vec![
+            1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18,
+        ];
+        let blob_data_ref = blob_data.as_slice();
+        let digest = digest_for_test_data(&blob_data);
+        let digest_hash = digest.hash.as_str();
+        let reads = AtomicU16::new(0);
+
+        let req = DownloadRequest {
+            file_digests: Some(vec![
+                NamedDigestWithPermissions {
+                    named_digest: NamedDigest {
+                        name: path1.to_owned(),
+                        digest: digest.clone(),
+                        ..Default::default()
+                    },
+                    ..Default::default()
+                },
+                NamedDigestWithPermissions {
+                    named_digest: NamedDigest {
+                        name: path2.to_owned(),
+                        digest: digest.clone(),
+                        ..Default::default()
+                    },
+                    ..Default::default()
+                },
+            ]),
+            ..Default::default()
+        };
+
+        download_impl(
+            &test_re_runtime_opts(),
+            &BlobNames::sha256(None),
+            req,
+            None,
+            10,
+            &ActiveTransferRegistry::new(),
+            |_req| async { Ok(BatchReadBlobsResponse { responses: vec![] }) },
+            |req| {
+                reads.fetch_add(1, Ordering::Relaxed);
+                async move {
+                    tokio::task::yield_now().await;
+                    assert_eq!(req.resource_name, format!("blobs/{digest_hash}/18"));
+                    anyhow::Ok(Box::pin(futures::stream::iter(vec![Ok(ReadResponse {
+                        data: blob_data_ref.to_vec(),
+                    })])))
+                }
+            },
+            || async {},
+        )
+        .await?;
+
+        assert_eq!(tokio::fs::read(&path1).await?, blob_data);
+        assert_eq!(tokio::fs::read(&path2).await?, blob_data);
+        assert_eq!(reads.load(Ordering::Relaxed), 1);
+
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn test_download_large_inlined_dedupes_concurrent_bytestream() -> anyhow::Result<()> {
+        let blob_data = vec![
+            1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18,
+        ];
+        let blob_data_ref = blob_data.as_slice();
+        let digest = digest_for_test_data(&blob_data);
+        let digest_hash = digest.hash.as_str();
+        let reads = AtomicU16::new(0);
+        let active_downloads = ActiveTransferRegistry::new();
+        let opts = test_re_runtime_opts();
+
+        let names = BlobNames::sha256(None);
+        let download = || {
+            download_impl(
+                &opts,
+                &names,
+                DownloadRequest {
+                    inlined_digests: Some(vec![digest.clone()]),
+                    ..Default::default()
+                },
+                None,
+                10,
+                &active_downloads,
+                |_req| async { Ok(BatchReadBlobsResponse { responses: vec![] }) },
+                |req| {
+                    reads.fetch_add(1, Ordering::Relaxed);
+                    async move {
+                        tokio::task::yield_now().await;
+                        assert_eq!(req.resource_name, format!("blobs/{digest_hash}/18"));
+                        anyhow::Ok(Box::pin(futures::stream::iter(vec![Ok(ReadResponse {
+                            data: blob_data_ref.to_vec(),
+                        })])))
+                    }
+                },
+                || async {},
+            )
+        };
+
+        let (res1, res2) = tokio::try_join!(download(), download())?;
+
+        assert_eq!(res1.inlined_blobs.unwrap()[0].blob, blob_data);
+        assert_eq!(res2.inlined_blobs.unwrap()[0].blob, blob_data);
+        assert_eq!(reads.load(Ordering::Relaxed), 1);
+
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn test_upload_large_named_dedupes_concurrent_bytestream() -> anyhow::Result<()> {
+        let blob_data = vec![
+            1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18,
+        ];
+        let blob_data_ref = blob_data.as_slice();
+        let digest = digest_for_test_data(&blob_data);
+        let writes = AtomicU16::new(0);
+
+        let work = tempfile::tempdir()?;
+        let path1 = work.path().join("path1");
+        let path1 = path1.to_str().context("tempdir is not utf8")?;
+        tokio::fs::write(path1, &blob_data).await?;
+
+        let path2 = work.path().join("path2");
+        let path2 = path2.to_str().context("tempdir is not utf8")?;
+        tokio::fs::write(path2, &blob_data).await?;
+
+        let req = UploadRequest {
+            files_with_digest: Some(vec![
+                NamedDigest {
+                    name: path1.to_owned(),
+                    digest: digest.clone(),
+                    ..Default::default()
+                },
+                NamedDigest {
+                    name: path2.to_owned(),
+                    digest: digest.clone(),
+                    ..Default::default()
+                },
+            ]),
+            ..Default::default()
+        };
+
+        upload_impl(
+            &BlobNames::sha256(None),
+            req,
+            None,
+            10,
+            None,
+            |_req| async { panic!("A BatchUpdateBlobs upload should not be triggered") },
+            |write_reqs| {
+                writes.fetch_add(1, Ordering::Relaxed);
+                async move {
+                    tokio::task::yield_now().await;
+                    let write_reqs: Vec<_> = write_reqs.collect().await;
+                    let uploaded = write_reqs
+                        .iter()
+                        .flat_map(|req| req.data.iter().copied())
+                        .collect::<Vec<_>>();
+                    assert_eq!(uploaded.as_slice(), blob_data_ref);
+                    anyhow::Ok(WriteResponse {
+                        committed_size: blob_data_ref.len() as i64,
+                    })
+                }
+            },
+        )
+        .await?;
+
+        assert_eq!(writes.load(Ordering::Relaxed), 1);
+
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn test_upload_large_inlined_dedupes_concurrent_bytestream() -> anyhow::Result<()> {
+        let blob_data = vec![
+            1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18,
+        ];
+        let blob_data_ref = blob_data.as_slice();
+        let digest = digest_for_test_data(&blob_data);
+        let writes = AtomicU16::new(0);
+
+        let req = UploadRequest {
+            inlined_blobs_with_digest: Some(vec![
+                InlinedBlobWithDigest {
+                    blob: blob_data.clone(),
+                    digest: digest.clone(),
+                    ..Default::default()
+                },
+                InlinedBlobWithDigest {
+                    blob: blob_data.clone(),
+                    digest: digest.clone(),
+                    ..Default::default()
+                },
+            ]),
+            ..Default::default()
+        };
+
+        upload_impl(
+            &BlobNames::sha256(None),
+            req,
+            None,
+            10,
+            None,
+            |_req| async { panic!("A BatchUpdateBlobs upload should not be triggered") },
+            |write_reqs| {
+                writes.fetch_add(1, Ordering::Relaxed);
+                async move {
+                    tokio::task::yield_now().await;
+                    let write_reqs: Vec<_> = write_reqs.collect().await;
+                    let uploaded = write_reqs
+                        .iter()
+                        .flat_map(|req| req.data.iter().copied())
+                        .collect::<Vec<_>>();
+                    assert_eq!(uploaded.as_slice(), blob_data_ref);
+                    anyhow::Ok(WriteResponse {
+                        committed_size: blob_data_ref.len() as i64,
+                    })
+                }
+            },
+        )
+        .await?;
+
+        assert_eq!(writes.load(Ordering::Relaxed), 1);
+
+        Ok(())
+    }
 }
 
 #[tokio::test]
@@ -6209,8 +6992,11 @@ async fn test_upload_compressed() -> anyhow::Result<()> {
         &BlobNames::sha256(Some("instance")),
         req,
         Some(Compressor::Zstd),
-        1,
         None,
+        1,
+        DEFAULT_REMOTE_CACHE_COMPRESSION_THRESHOLD,
+        None,
+        &ActiveTransferRegistry::new(),
         |_req| async move {
             panic!("Not called");
         },
@@ -6258,6 +7044,7 @@ async fn test_download_compressed() -> anyhow::Result<()> {
         },
         Some(Compressor::Zstd),
         10,
+        &ActiveTransferRegistry::new(),
         |_req| async { panic!("not called") },
         |_req| {
             let compressed_data = compressed_data.clone();

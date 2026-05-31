@@ -835,8 +835,11 @@ async fn upload(
         &BlobNames::sha256(None),
         request,
         None,
-        max_total_batch_size,
         None,
+        max_total_batch_size,
+        DEFAULT_REMOTE_CACHE_COMPRESSION_THRESHOLD,
+        None,
+        &ActiveTransferRegistry::new(),
         |re_request| async move {
             retry_grpc_request(DEFAULT_RETRIES, retry_max_delay, || {
                 let re_request = re_request.clone();
