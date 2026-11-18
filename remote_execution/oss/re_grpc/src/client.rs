@@ -1407,6 +1407,10 @@ impl REClient {
                     if let Some(rs) = find_missing_cache.get(digest) {
                         // We have our final result already cached
                         remote_results.insert(digest.clone(), rs);
+                    } else if digests_to_check.contains(digest) {
+                        // This digest is already part of the in-flight request. The
+                        // final response is rebuilt from the original request, so this
+                        // duplicate will still get a matching TTL entry.
                     } else {
                         // We can check this blob
                         digests_to_check.push(digest.clone());
@@ -1471,19 +1475,11 @@ impl REClient {
         }
 
         Ok(GetDigestsTtlResponse {
-            digests_with_ttl: remote_results
-                .iter()
-                .map(|(digest, rs)| match rs {
-                    DigestRemoteState::Missing => DigestWithTtl {
-                        digest: digest.clone(),
-                        ttl: 0,
-                    },
-                    DigestRemoteState::ExistsOnRemote => DigestWithTtl {
-                        digest: digest.clone(),
-                        ttl: self.runtime_opts.cas_ttl_secs,
-                    },
-                })
-                .collect::<Vec<DigestWithTtl>>(),
+            digests_with_ttl: digests_with_ttl_for_requested_digests(
+                &request.digests,
+                &remote_results,
+                self.runtime_opts.cas_ttl_secs,
+            )?,
         })
     }
 
@@ -1551,6 +1547,29 @@ impl REClient {
     pub fn release_temporary_memory(&self) -> anyhow::Result<()> {
         Ok(())
     }
+}
+
+fn digests_with_ttl_for_requested_digests(
+    requested_digests: &[TDigest],
+    remote_results: &HashMap<TDigest, DigestRemoteState>,
+    cas_ttl_secs: i64,
+) -> anyhow::Result<Vec<DigestWithTtl>> {
+    requested_digests
+        .iter()
+        .map(|digest| {
+            let state = remote_results.get(digest).with_context(|| {
+                format!("No FindMissingBlobs result recorded for requested digest `{digest}`")
+            })?;
+            let ttl = match state {
+                DigestRemoteState::Missing => 0,
+                DigestRemoteState::ExistsOnRemote => cas_ttl_secs,
+            };
+            Ok(DigestWithTtl {
+                digest: digest.clone(),
+                ttl,
+            })
+        })
+        .collect()
 }
 
 fn convert_action_result(
@@ -4207,6 +4226,40 @@ mod tests {
         assert_eq!(substitute_env_vars_impl("foo", getter).unwrap(), "foo");
         assert_eq!(substitute_env_vars_impl("FOO", getter).unwrap(), "FOO");
         assert!(substitute_env_vars_impl("$FOO$BAZ", getter).is_err());
+    }
+
+    #[test]
+    fn test_digests_with_ttl_preserves_requested_duplicates() -> anyhow::Result<()> {
+        let digest1 = TDigest {
+            hash: "aa".to_owned(),
+            size_in_bytes: 1,
+            ..Default::default()
+        };
+        let digest2 = TDigest {
+            hash: "bb".to_owned(),
+            size_in_bytes: 2,
+            ..Default::default()
+        };
+
+        let mut remote_results = HashMap::new();
+        remote_results.insert(digest1.clone(), DigestRemoteState::ExistsOnRemote);
+        remote_results.insert(digest2.clone(), DigestRemoteState::Missing);
+
+        let digests_with_ttl = digests_with_ttl_for_requested_digests(
+            &[digest1.clone(), digest2.clone(), digest1.clone()],
+            &remote_results,
+            17,
+        )?;
+
+        assert_eq!(digests_with_ttl.len(), 3);
+        assert_eq!(digests_with_ttl[0].digest, digest1);
+        assert_eq!(digests_with_ttl[0].ttl, 17);
+        assert_eq!(digests_with_ttl[1].digest, digest2);
+        assert_eq!(digests_with_ttl[1].ttl, 0);
+        assert_eq!(digests_with_ttl[2].digest, digest1);
+        assert_eq!(digests_with_ttl[2].ttl, 17);
+
+        Ok(())
     }
 }
 
