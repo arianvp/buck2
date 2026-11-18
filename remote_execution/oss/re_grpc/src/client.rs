@@ -70,6 +70,7 @@ use re_grpc_proto::build::bazel::remote::execution::v2::content_addressable_stor
 use re_grpc_proto::build::bazel::remote::execution::v2::digest_function;
 use re_grpc_proto::build::bazel::remote::execution::v2::execution_client::ExecutionClient;
 use re_grpc_proto::build::bazel::remote::execution::v2::execution_stage;
+use re_grpc_proto::build::bazel::semver::SemVer;
 use re_grpc_proto::google::bytestream::ReadRequest;
 use re_grpc_proto::google::bytestream::ReadResponse;
 use re_grpc_proto::google::bytestream::WriteRequest;
@@ -603,6 +604,160 @@ fn execution_enabled_from_capabilities(
     execution_capabilities.is_some_and(|capabilities| capabilities.exec_enabled)
 }
 
+fn validate_priority_in_range(
+    priority: i32,
+    option_name: &str,
+    ranges: &[PriorityRange],
+) -> anyhow::Result<()> {
+    if priority == 0 {
+        return Ok(());
+    }
+
+    if ranges
+        .iter()
+        .any(|range| range.min_priority <= priority && priority <= range.max_priority)
+    {
+        return Ok(());
+    }
+
+    Err(anyhow::anyhow!(
+        "`{option_name}` {priority} is outside of server supported range {}",
+        priority_range_names(ranges)
+    ))
+}
+
+fn validate_remote_execution_enabled(execution_enabled: Option<bool>) -> anyhow::Result<()> {
+    match execution_enabled {
+        Some(false) => Err(anyhow::anyhow!(concat!(
+            "Remote execution is not supported by the remote server or the ",
+            "current account is not authorized to use remote execution"
+        ))),
+        Some(true) | None => Ok(()),
+    }
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+struct ApiVersion {
+    major: i32,
+    minor: i32,
+    patch: i32,
+    prerelease: String,
+}
+
+impl ApiVersion {
+    fn client_low() -> Self {
+        Self::new(2, 0, 0, "")
+    }
+
+    fn client_high() -> Self {
+        Self::new(2, 11, 0, "")
+    }
+
+    fn new(major: i32, minor: i32, patch: i32, prerelease: &str) -> Self {
+        Self {
+            major,
+            minor,
+            patch,
+            prerelease: prerelease.to_owned(),
+        }
+    }
+
+    fn from_semver(semver: Option<&SemVer>) -> Self {
+        let Some(semver) = semver else {
+            return Self::new(0, 0, 0, "");
+        };
+
+        Self {
+            major: semver.major,
+            minor: semver.minor,
+            patch: semver.patch,
+            prerelease: semver.prerelease.clone(),
+        }
+    }
+}
+
+impl std::fmt::Display for ApiVersion {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        if !self.prerelease.is_empty() {
+            return f.write_str(&self.prerelease);
+        }
+        if self.patch != 0 {
+            write!(f, "{}.{}.{}", self.major, self.minor, self.patch)
+        } else {
+            write!(f, "{}.{}", self.major, self.minor)
+        }
+    }
+}
+
+impl Ord for ApiVersion {
+    fn cmp(&self, other: &Self) -> std::cmp::Ordering {
+        match (self.prerelease.is_empty(), other.prerelease.is_empty()) {
+            (false, true) => return std::cmp::Ordering::Less,
+            (true, false) => return std::cmp::Ordering::Greater,
+            (false, false) => return self.prerelease.cmp(&other.prerelease),
+            (true, true) => {}
+        }
+
+        self.major
+            .cmp(&other.major)
+            .then_with(|| self.minor.cmp(&other.minor))
+            .then_with(|| self.patch.cmp(&other.patch))
+    }
+}
+
+impl PartialOrd for ApiVersion {
+    fn partial_cmp(&self, other: &Self) -> Option<std::cmp::Ordering> {
+        Some(self.cmp(other))
+    }
+}
+
+fn highest_supported_api_version(
+    server_low: &ApiVersion,
+    server_high: &ApiVersion,
+) -> Option<ApiVersion> {
+    let client_low = ApiVersion::client_low();
+    let client_high = ApiVersion::client_high();
+    let highest_low = std::cmp::max(client_low, server_low.clone());
+    let lowest_high = std::cmp::min(client_high, server_high.clone());
+
+    if highest_low <= lowest_high {
+        Some(lowest_high)
+    } else {
+        None
+    }
+}
+
+fn validate_re_api_versions(
+    low_api_version: Option<&SemVer>,
+    high_api_version: Option<&SemVer>,
+    deprecated_api_version: Option<&SemVer>,
+) -> anyhow::Result<Option<String>> {
+    let server_low = ApiVersion::from_semver(low_api_version);
+    let server_high = ApiVersion::from_semver(high_api_version);
+
+    if highest_supported_api_version(&server_low, &server_high).is_some() {
+        return Ok(None);
+    }
+
+    if let Some(deprecated_api_version) = deprecated_api_version {
+        let deprecated = ApiVersion::from_semver(Some(deprecated_api_version));
+        if let Some(highest) = highest_supported_api_version(&deprecated, &server_high) {
+            return Ok(Some(format!(
+                "The highest RE API version Buck2 supports {highest} is deprecated by the server. \
+                Please upgrade to the server's recommended version: {server_low} to {server_high}."
+            )));
+        }
+    }
+
+    Err(anyhow::anyhow!(
+        "The client supported RE API versions, {} to {}, are not supported by the server, {} to {}. Please switch to a different server or upgrade Buck2.",
+        ApiVersion::client_low(),
+        ApiVersion::client_high(),
+        server_low,
+        server_high,
+    ))
+}
+
 pub struct REClientBuilder;
 
 impl REClientBuilder {
@@ -647,6 +802,13 @@ impl REClientBuilder {
                 retry_max_delay: Duration::from_millis(retry_max_delay_ms),
             };
             let capabilities = server.get_capabilities(engine_address).await?;
+            if let Some(warning) = validate_re_api_versions(
+                capabilities.low_api_version.as_ref(),
+                capabilities.high_api_version.as_ref(),
+                capabilities.deprecated_api_version.as_ref(),
+            )? {
+                tracing::warn!("{}", warning);
+            }
             let servers = server
                 .digest_functions(
                     opts,
@@ -1638,6 +1800,8 @@ impl REClient {
         metadata: &RemoteExecutionMetadata,
         mut execute_request: ExecuteRequest,
     ) -> anyhow::Result<BoxStream<'static, anyhow::Result<ExecuteWithProgressResponse>>> {
+        validate_remote_execution_enabled(self.capabilities.execution_enabled)?;
+
         // TODO(aloiscochard): Map those properly in the request
         // use crate::proto::build::bazel::remote::execution::v2::ExecutionPolicy;
 
@@ -1646,6 +1810,12 @@ impl REClient {
             .as_ref()
             .map(|ep| ep.priority)
             .unwrap_or_default();
+        validate_priority_in_range(
+            execution_priority,
+            "remote_execution_priority",
+            &self.capabilities.execution_priority_ranges,
+        )?;
+
         let pool = self.pool.dupe();
         let interceptor = self.interceptor.dupe();
         let engine_address = self.engine_address.clone();
@@ -3732,6 +3902,19 @@ mod tests {
     }
 
     #[test]
+    fn test_validate_remote_execution_enabled() -> anyhow::Result<()> {
+        validate_remote_execution_enabled(None)?;
+        validate_remote_execution_enabled(Some(true))?;
+
+        let err = validate_remote_execution_enabled(Some(false))
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("Remote execution is not supported"));
+
+        Ok(())
+    }
+
+    #[test]
     fn test_default_capabilities_are_disabled() {
         assert!(!action_cache_update_enabled_from_capabilities(None));
         assert!(!action_cache_update_enabled_from_capabilities(Some(
@@ -3756,6 +3939,72 @@ mod tests {
                 ..Default::default()
             }
         )));
+    }
+
+    #[test]
+    fn test_validate_priority_in_range() -> anyhow::Result<()> {
+        let ranges = vec![
+            PriorityRange {
+                min_priority: 1,
+                max_priority: 10,
+            },
+            PriorityRange {
+                min_priority: 20,
+                max_priority: 30,
+            },
+        ];
+
+        validate_priority_in_range(0, "remote_execution_priority", &[])?;
+        validate_priority_in_range(1, "remote_execution_priority", &ranges)?;
+        validate_priority_in_range(30, "remote_execution_priority", &ranges)?;
+
+        let err = validate_priority_in_range(11, "remote_execution_priority", &ranges)
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("1-10,20-30"));
+
+        let err = validate_priority_in_range(1, "remote_execution_priority", &[])
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("<unknown>"));
+
+        Ok(())
+    }
+
+    fn semver(major: i32, minor: i32, patch: i32) -> SemVer {
+        SemVer {
+            major,
+            minor,
+            patch,
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn test_validate_re_api_versions() -> anyhow::Result<()> {
+        assert_eq!(
+            validate_re_api_versions(Some(&semver(2, 0, 0)), Some(&semver(2, 11, 0)), None)?,
+            None
+        );
+        assert_eq!(
+            validate_re_api_versions(Some(&semver(2, 1, 0)), Some(&semver(2, 3, 0)), None)?,
+            None
+        );
+
+        let warning = validate_re_api_versions(
+            Some(&semver(3, 0, 0)),
+            Some(&semver(3, 1, 0)),
+            Some(&semver(2, 0, 0)),
+        )?
+        .expect("deprecated overlap should warn");
+        assert!(warning.contains("deprecated"));
+
+        let err = validate_re_api_versions(Some(&semver(3, 0, 0)), Some(&semver(3, 1, 0)), None)
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("not supported by the server"));
+
+        Ok(())
     }
 
     fn test_digest(hash: &str, size_in_bytes: i64) -> TDigest {
