@@ -192,12 +192,12 @@ fn create_endpoint(
     // Configure gRPC keepalive settings (always enabled with sensible defaults)
     endpoint = endpoint
         .http2_keep_alive_interval(Duration::from_secs(
-            config.grpc_keepalive_time_secs.unwrap_or(30),
+            config.grpc_keepalive_time_secs.unwrap_or(60),
         ))
         .keep_alive_timeout(Duration::from_secs(
-            config.grpc_keepalive_timeout_secs.unwrap_or(10),
+            config.grpc_keepalive_timeout_secs.unwrap_or(20),
         ))
-        .keep_alive_while_idle(config.grpc_keepalive_while_idle.unwrap_or(true));
+        .keep_alive_while_idle(config.grpc_keepalive_while_idle.unwrap_or(false));
 
     Ok(endpoint)
 }
