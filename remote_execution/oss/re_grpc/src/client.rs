@@ -1719,6 +1719,12 @@ impl REClient {
     ) -> impl Future<Output = anyhow::Result<UploadResponse>> + Send + use<'a> {
         let metadata = metadata.clone();
         async move {
+            let mut request = request;
+            if request.upload_only_missing {
+                request = self
+                    .filter_upload_request_to_missing(metadata.clone(), request)
+                    .await?;
+            }
             validate_upload_request_sizes(&request, self.capabilities.max_cas_blob_size_bytes)?;
             let uploaded_digests = upload_payload_digests(&request);
             let response = upload_impl(
@@ -1773,6 +1779,35 @@ impl REClient {
 
             Ok(response)
         }
+    }
+
+    async fn filter_upload_request_to_missing(
+        &self,
+        metadata: RemoteExecutionMetadata,
+        request: UploadRequest,
+    ) -> anyhow::Result<UploadRequest> {
+        let digests = upload_request_digests(&request);
+        if digests.is_empty() {
+            return Ok(request);
+        }
+
+        let missing = self
+            .get_digests_ttl(
+                &metadata,
+                GetDigestsTtlRequest {
+                    digests,
+                    is_for_upload: Some(true),
+                    _dot_dot: (),
+                },
+            )
+            .await?
+            .digests_with_ttl
+            .into_iter()
+            .filter(|digest| digest.ttl == 0)
+            .map(|digest| digest.digest)
+            .collect::<HashSet<_>>();
+
+        Ok(filter_upload_request_by_missing_digests(request, &missing))
     }
 
     fn mark_digests_exist_on_remote(&self, digests: impl IntoIterator<Item = TDigest>) {
@@ -2108,6 +2143,21 @@ fn validate_upload_request_sizes(
     Ok(())
 }
 
+fn upload_request_digests(request: &UploadRequest) -> Vec<TDigest> {
+    let mut digests = Vec::new();
+
+    digests.extend(upload_payload_digests(request));
+    if let Some(directories) = &request.directories {
+        digests.extend(
+            directories
+                .iter()
+                .filter_map(|directory| directory.digest.clone()),
+        );
+    }
+
+    digests
+}
+
 fn upload_payload_digests(request: &UploadRequest) -> Vec<TDigest> {
     let mut digests = Vec::new();
 
@@ -2119,6 +2169,45 @@ fn upload_payload_digests(request: &UploadRequest) -> Vec<TDigest> {
     }
 
     digests
+}
+
+fn filter_upload_request_by_missing_digests(
+    mut request: UploadRequest,
+    missing_digests: &HashSet<TDigest>,
+) -> UploadRequest {
+    request.upload_only_missing = false;
+
+    if let Some(blobs) = request.inlined_blobs_with_digest.take() {
+        request.inlined_blobs_with_digest = Some(
+            blobs
+                .into_iter()
+                .filter(|blob| missing_digests.contains(&blob.digest))
+                .collect(),
+        );
+    }
+    if let Some(files) = request.files_with_digest.take() {
+        request.files_with_digest = Some(
+            files
+                .into_iter()
+                .filter(|file| missing_digests.contains(&file.digest))
+                .collect(),
+        );
+    }
+    if let Some(directories) = request.directories.take() {
+        request.directories = Some(
+            directories
+                .into_iter()
+                .filter(|directory| {
+                    directory
+                        .digest
+                        .as_ref()
+                        .is_some_and(|digest| missing_digests.contains(digest))
+                })
+                .collect(),
+        );
+    }
+
+    request
 }
 
 fn digest_name(digest: &Digest) -> String {
@@ -3836,6 +3925,99 @@ mod tests {
         .to_string();
 
         assert!(directory_err.contains("oversized directory `tree`"));
+    }
+
+    #[test]
+    fn test_filter_upload_request_by_missing_digests() {
+        let present = test_digest("aa", 1);
+        let missing_file = test_digest("bb", 2);
+        let missing_blob = test_digest("cc", 3);
+        let missing_directory = test_digest("dd", 4);
+
+        let request = UploadRequest {
+            files_with_digest: Some(vec![
+                NamedDigest {
+                    name: "present.out".to_owned(),
+                    digest: present.clone(),
+                    ..Default::default()
+                },
+                NamedDigest {
+                    name: "missing.out".to_owned(),
+                    digest: missing_file.clone(),
+                    ..Default::default()
+                },
+            ]),
+            inlined_blobs_with_digest: Some(vec![
+                InlinedBlobWithDigest {
+                    blob: b"present".to_vec(),
+                    digest: present.clone(),
+                    ..Default::default()
+                },
+                InlinedBlobWithDigest {
+                    blob: b"missing".to_vec(),
+                    digest: missing_blob.clone(),
+                    ..Default::default()
+                },
+            ]),
+            directories: Some(vec![
+                Path {
+                    path: "present-tree".to_owned(),
+                    digest: Some(present.clone()),
+                    ..Default::default()
+                },
+                Path {
+                    path: "missing-tree".to_owned(),
+                    digest: Some(missing_directory.clone()),
+                    ..Default::default()
+                },
+                Path {
+                    path: "unknown-tree".to_owned(),
+                    digest: None,
+                    ..Default::default()
+                },
+            ]),
+            upload_only_missing: true,
+            ..Default::default()
+        };
+
+        assert_eq!(upload_request_digests(&request).len(), 6);
+        assert_eq!(upload_payload_digests(&request).len(), 4);
+
+        let missing_digests = HashSet::from([
+            missing_file.clone(),
+            missing_blob.clone(),
+            missing_directory.clone(),
+        ]);
+        let request = filter_upload_request_by_missing_digests(request, &missing_digests);
+
+        assert!(!request.upload_only_missing);
+        assert_eq!(
+            request
+                .files_with_digest
+                .unwrap()
+                .into_iter()
+                .map(|file| file.digest)
+                .collect::<Vec<_>>(),
+            vec![missing_file]
+        );
+        assert_eq!(
+            request
+                .inlined_blobs_with_digest
+                .unwrap()
+                .into_iter()
+                .map(|blob| blob.digest)
+                .collect::<Vec<_>>(),
+            vec![missing_blob]
+        );
+        assert_eq!(
+            request
+                .directories
+                .unwrap()
+                .into_iter()
+                .map(|directory| directory.digest.unwrap())
+                .collect::<Vec<_>>(),
+            vec![missing_directory]
+        );
     }
 
     #[test]
