@@ -559,7 +559,7 @@ async fn test_wait_execution_after_goaway() -> anyhow::Result<()> {
 
 fn ones_digest(size: usize) -> TDigest {
     TDigest {
-        hash: format!("{size:064x}"),
+        hash: hex::encode(Sha256::digest(vec![1; size])),
         size_in_bytes: size as i64,
         ..Default::default()
     }
@@ -904,7 +904,7 @@ async fn test_refused_upload_does_not_reconnect() -> anyhow::Result<()> {
     let request = BatchUpdateBlobsRequest {
         requests: vec![batch_update_blobs_request::Request {
             digest: Some(Digest {
-                hash: format!("{:064x}", blob.len()),
+                hash: hex::encode(Sha256::digest(&blob)),
                 size_bytes: blob.len() as i64,
             }),
             data: blob,
