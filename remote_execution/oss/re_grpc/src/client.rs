@@ -114,6 +114,7 @@ use crate::request::*;
 use crate::response::*;
 
 const DEFAULT_MAX_TOTAL_BATCH_SIZE: usize = 4 * 1000 * 1000;
+const DEFAULT_REMOTE_CACHE_COMPRESSION_THRESHOLD: usize = 100;
 const DEFAULT_RETRIES: usize = 5;
 const GRPC_RETRY_INITIAL_DELAY_MILLIS: u64 = 100;
 const DEFAULT_RETRY_MAX_DELAY_MILLIS: u64 = 5000;
@@ -479,6 +480,8 @@ pub struct RECapabilities {
     /// Compressors supported by the "compressed-blobs" bytestream resources. Also used to decide
     /// whether we can request zstd-compressed `BatchReadBlobs` responses.
     supported_compressors: Vec<Compressor>,
+    /// Compressors supported for BatchUpdateBlobs inlined data.
+    supported_batch_update_compressors: Vec<Compressor>,
     /// Supported nonzero execution priority ranges.
     execution_priority_ranges: Vec<PriorityRange>,
     /// Whether the action cache accepts updates, if advertised by the server.
@@ -503,6 +506,8 @@ pub struct RERuntimeOpts {
     find_missing_blobs_batch_size: usize,
     /// Whether to request zstd-compressed `BatchReadBlobs` responses (server supports zstd).
     batch_read_zstd: bool,
+    /// Minimum blob size for remote cache compression.
+    remote_cache_compression_threshold: usize,
     /// Number of retries to apply for transient gRPC errors.
     retries: usize,
     /// Maximum delay between retry attempts.
@@ -526,6 +531,14 @@ impl Compressor {
             Some(Self::Brotli)
         } else {
             None
+        }
+    }
+
+    fn as_grpc(self) -> i32 {
+        match self {
+            Self::Zstd => compressor::Value::Zstd as i32,
+            Self::Deflate => compressor::Value::Deflate as i32,
+            Self::Brotli => compressor::Value::Brotli as i32,
         }
     }
 
@@ -603,6 +616,45 @@ fn execution_enabled_from_capabilities(
     execution_capabilities.is_some_and(|capabilities| capabilities.exec_enabled)
 }
 
+fn select_preferred_compressor(compressors: &[Compressor]) -> Option<Compressor> {
+    if compressors.contains(&Compressor::Zstd) {
+        Some(Compressor::Zstd)
+    } else if compressors.contains(&Compressor::Brotli) {
+        Some(Compressor::Brotli)
+    } else if compressors.contains(&Compressor::Deflate) {
+        Some(Compressor::Deflate)
+    } else {
+        None
+    }
+}
+
+fn compression_for_blob(
+    compressor: Option<Compressor>,
+    size_in_bytes: i64,
+    threshold: usize,
+) -> Option<Compressor> {
+    let size = usize::try_from(size_in_bytes).ok()?;
+    if size == 0 || size < threshold {
+        None
+    } else {
+        compressor
+    }
+}
+
+async fn compress_data(data: Vec<u8>, compressor: Compressor) -> anyhow::Result<Vec<u8>> {
+    async fn read_all(mut reader: impl AsyncRead + Unpin) -> anyhow::Result<Vec<u8>> {
+        let mut data = Vec::new();
+        reader.read_to_end(&mut data).await?;
+        Ok(data)
+    }
+
+    match compressor {
+        Compressor::Zstd => read_all(ZstdEncoder::new(Cursor::new(data))).await,
+        Compressor::Deflate => read_all(DeflateEncoder::new(Cursor::new(data))).await,
+        Compressor::Brotli => read_all(BrotliEncoder::new(Cursor::new(data))).await,
+    }
+}
+
 pub struct REClientBuilder;
 
 impl REClientBuilder {
@@ -662,6 +714,7 @@ impl REClientBuilder {
                 max_total_batch_size: DEFAULT_MAX_TOTAL_BATCH_SIZE,
                 max_cas_blob_size_bytes: None,
                 supported_compressors: Vec::new(),
+                supported_batch_update_compressors: Vec::new(),
                 execution_priority_ranges: Vec::new(),
                 action_cache_update_enabled: None,
                 execution_enabled: None,
@@ -682,25 +735,13 @@ impl REClientBuilder {
             ));
         }
 
-        // Choose a ByteStream compressor
-        let bystream_compressor = if capabilities
-            .supported_compressors
-            .contains(&Compressor::Zstd)
-        {
-            Some(Compressor::Zstd)
-        } else if capabilities
-            .supported_compressors
-            .contains(&Compressor::Brotli)
-        {
-            Some(Compressor::Brotli)
-        } else if capabilities
-            .supported_compressors
-            .contains(&Compressor::Deflate)
-        {
-            Some(Compressor::Deflate)
-        } else {
-            None
-        };
+        // Choose compressors for ByteStream and inlined batch uploads.
+        let bystream_compressor = select_preferred_compressor(&capabilities.supported_compressors);
+        let batch_update_compressor =
+            select_preferred_compressor(&capabilities.supported_batch_update_compressors);
+        let remote_cache_compression_threshold = opts
+            .remote_cache_compression_threshold
+            .unwrap_or(DEFAULT_REMOTE_CACHE_COMPRESSION_THRESHOLD);
 
         tracing::info!(
             max_total_batch_size = capabilities.max_total_batch_size,
@@ -745,6 +786,7 @@ impl REClientBuilder {
                 batch_read_zstd: capabilities
                     .supported_compressors
                     .contains(&Compressor::Zstd),
+                remote_cache_compression_threshold,
                 retries,
                 retry_max_delay_ms,
             },
@@ -757,6 +799,7 @@ impl REClientBuilder {
             cas_address,
             engine_address.clone(),
             action_cache_address,
+            batch_update_compressor,
         ))
     }
 
@@ -769,6 +812,16 @@ impl REClientBuilder {
         let supported_compressors = if let Some(cache_cap) = &resp.cache_capabilities {
             cache_cap
                 .supported_compressors
+                .iter()
+                .copied()
+                .filter_map(Compressor::from_grpc)
+                .collect()
+        } else {
+            Vec::new()
+        };
+        let supported_batch_update_compressors = if let Some(cache_cap) = &resp.cache_capabilities {
+            cache_cap
+                .supported_batch_update_compressors
                 .iter()
                 .copied()
                 .filter_map(Compressor::from_grpc)
@@ -794,6 +847,7 @@ impl REClientBuilder {
 
         RECapabilities {
             max_total_batch_size,
+            supported_batch_update_compressors,
             max_cas_blob_size_bytes: resp.cache_capabilities.as_ref().and_then(|cache_cap| {
                 let size = cache_cap.max_cas_blob_size_bytes;
                 if size > 0 { Some(size) } else { None }
@@ -992,6 +1046,7 @@ pub struct REClient {
     cas_address: String,
     engine_address: String,
     action_cache_address: String,
+    batch_update_compressor: Option<Compressor>,
 }
 
 impl Drop for REClient {
@@ -1046,7 +1101,7 @@ impl BatchUploadReqAggregator {
 
         self.curr_request_size += size_in_bytes;
 
-        if self.curr_request_size >= self.max_msg_size {
+        if self.curr_request_size > self.max_msg_size {
             self.requests.push(std::mem::take(&mut self.curr_req));
             self.curr_request_size = size_in_bytes;
         }
@@ -1525,6 +1580,7 @@ impl REClient {
         cas_address: String,
         engine_address: String,
         action_cache_address: String,
+        batch_update_compressor: Option<Compressor>,
     ) -> Self {
         let cas_ttl_secs = runtime_opts.cas_ttl_secs;
         REClient {
@@ -1543,6 +1599,7 @@ impl REClient {
             cas_address,
             engine_address,
             action_cache_address,
+            batch_update_compressor,
         }
     }
 
@@ -1725,7 +1782,9 @@ impl REClient {
                 &self.names,
                 request,
                 self.bystream_compressor,
+                self.batch_update_compressor,
                 self.capabilities.max_total_batch_size,
+                self.runtime_opts.remote_cache_compression_threshold,
                 self.runtime_opts.max_concurrent_uploads_per_action,
                 |re_request| {
                     let metadata = metadata.clone();
@@ -2466,9 +2525,15 @@ where
             .digest_function_of(digest)
             .map(DigestFunction::to_grpc)
     };
+    let remote_cache_compression_threshold = opts.remote_cache_compression_threshold;
 
     let bystream_fut = |digest: TDigest| async move {
-        let resource_name = names.read_resource(bystream_compressor, &digest)?;
+        let compressor = compression_for_blob(
+            bystream_compressor,
+            digest.size_in_bytes,
+            remote_cache_compression_threshold,
+        );
+        let resource_name = names.read_resource(compressor, &digest)?;
 
         bystream_fut(ReadRequest {
             resource_name: resource_name.clone(),
@@ -2481,7 +2546,8 @@ where
             let blob_reader = StreamReader::new(
                 p.map(|r| r.map(|rr| Cursor::new(rr.data)).map_err(io::Error::other)),
             );
-            let reader: Pin<Box<dyn AsyncRead + Unpin + Send>> = match bystream_compressor {
+            // Wrap the blob reader in a compression reader
+            let reader: Pin<Box<dyn AsyncRead + Unpin + Send>> = match compressor {
                 None => Pin::new(Box::new(blob_reader)),
                 Some(Compressor::Zstd) => {
                     let mut decoder = ZstdDecoder::new(blob_reader);
@@ -2530,19 +2596,21 @@ where
         let mut curr_size = 0;
         let mut curr_digests = vec![];
         for digest in digests.into_iter().map(tdigest_to) {
-            if digest.size_bytes as usize >= max_total_batch_size {
+            if digest.size_bytes as usize > max_total_batch_size {
                 // digest is too big to download in a BatchReadBlobsRequest
                 // need to use the bytstream api
                 continue;
             }
-            curr_size += digest.size_bytes;
-            if curr_size >= max_total_batch_size as i64 {
+            let would_exceed = curr_size + digest.size_bytes > max_total_batch_size as i64;
+            if !curr_digests.is_empty() && would_exceed {
                 requests.push(names.batch_read_blobs(
                     digest_function,
                     std::mem::take(&mut curr_digests),
                     acceptable_compressors.clone(),
                 ));
                 curr_size = digest.size_bytes;
+            } else {
+                curr_size += digest.size_bytes;
             }
             curr_digests.push(digest.clone());
         }
@@ -2599,7 +2667,7 @@ where
 
     let mut inlined_blobs = vec![];
     for digest in inlined_digests {
-        let data = if digest.size_in_bytes as usize >= max_total_batch_size {
+        let data = if digest.size_in_bytes as usize > max_total_batch_size {
             let mut accum = vec![];
             let mut reader = bystream_fut(digest.clone()).await?;
             tokio::io::copy(&mut reader, &mut accum).await?;
@@ -2636,7 +2704,7 @@ where
             // If the data is small enough to be transferred in a batch
             // blob update, write it all at once to the file. Otherwise, it'll
             // be streamed in chunks as the remote responds.
-            if req.named_digest.digest.size_in_bytes < max_total_batch_size as i64 {
+            if req.named_digest.digest.size_in_bytes <= max_total_batch_size as i64 {
                 let data = get(&req.named_digest.digest)?;
                 file.write_all(&data)
                     .await
@@ -2814,11 +2882,40 @@ where
     Ok(())
 }
 
+async fn send_batch_update_blobs<Cas>(
+    request: BatchUpdateBlobsRequest,
+    cas_f: impl Fn(BatchUpdateBlobsRequest) -> Cas + Sync + Send + Copy,
+) -> anyhow::Result<Vec<String>>
+where
+    Cas: Future<Output = anyhow::Result<BatchUpdateBlobsResponse>> + Send,
+{
+    if request.requests.is_empty() {
+        return Ok(Vec::new());
+    }
+
+    let blob_hashes = request
+        .requests
+        .iter()
+        .map(|x| x.digest.as_ref().unwrap().hash.clone())
+        .collect::<Vec<String>>();
+    let requested_digests = request
+        .requests
+        .iter()
+        .map(|x| x.digest.as_ref().unwrap().clone())
+        .collect::<Vec<_>>();
+
+    let response = cas_f(request).await?;
+    validate_batch_update_blobs_response(&requested_digests, &response)?;
+    Ok(blob_hashes)
+}
+
 async fn upload_impl<Byt, Cas>(
     names: &BlobNames,
     request: UploadRequest,
     bystream_compressor: Option<Compressor>,
+    batch_update_compressor: Option<Compressor>,
     max_total_batch_size: usize,
+    remote_cache_compression_threshold: usize,
     max_concurrent_uploads: Option<usize>,
     cas_f: impl Fn(BatchUpdateBlobsRequest) -> Cas + Sync + Send + Copy,
     bystream_fut: impl Fn(ReceiverStream<WriteRequest>) -> Byt + Sync + Send + Copy,
@@ -2838,8 +2935,9 @@ where
     let bystream_fut = |resource_name: String,
                         size_in_bytes: i64,
                         reader: Box<dyn AsyncBufRead + Unpin + Send>,
-                        expected_digest: TDigest| async move {
-        let validator = if bystream_compressor.is_none() {
+                        expected_digest: TDigest,
+                        blob_compressor: Option<Compressor>| async move {
+        let validator = if blob_compressor.is_none() {
             let hash_function = names
                 .digest_function_of(&expected_digest)
                 .map(DigestFunction::to_grpc);
@@ -2847,7 +2945,7 @@ where
         } else {
             None
         };
-        let reader: Pin<Box<dyn AsyncRead + Unpin + Send>> = match bystream_compressor {
+        let reader: Pin<Box<dyn AsyncRead + Unpin + Send>> = match blob_compressor {
             None => Pin::new(Box::new(reader)),
             Some(Compressor::Zstd) => Pin::new(Box::new(ZstdEncoder::new(reader))),
             Some(Compressor::Deflate) => Pin::new(Box::new(DeflateEncoder::new(reader))),
@@ -2873,12 +2971,17 @@ where
         if size == 0 {
             continue;
         }
-        if size < max_total_batch_size as i64 {
+        if size <= max_total_batch_size as i64 {
             batched_blob_updates.push(BatchUploadRequest::Blob(blob));
             continue;
         }
 
-        let resource_name = names.write_resource(bystream_compressor, &blob.digest)?;
+        let blob_compressor = compression_for_blob(
+            bystream_compressor,
+            size,
+            remote_cache_compression_threshold,
+        );
+        let resource_name = names.write_resource(blob_compressor, &blob.digest)?;
         let data = prost::bytes::Bytes::from(blob.blob);
         let fut = async move {
             retry(|| async {
@@ -2887,6 +2990,7 @@ where
                     size,
                     Box::new(Cursor::new(data.clone())),
                     blob.digest.clone(),
+                    blob_compressor,
                 )
                 .await?;
                 Ok(vec![hash.clone()])
@@ -2905,11 +3009,16 @@ where
             continue;
         }
         let file_digest = file.digest.clone();
-        if size < max_total_batch_size as i64 {
+        if size <= max_total_batch_size as i64 {
             batched_blob_updates.push(BatchUploadRequest::File(file));
             continue;
         }
-        let resource_name = names.write_resource(bystream_compressor, &file.digest)?;
+        let blob_compressor = compression_for_blob(
+            bystream_compressor,
+            size,
+            remote_cache_compression_threshold,
+        );
+        let resource_name = names.write_resource(blob_compressor, &file.digest)?;
 
         let fut = async move {
             retry(|| async {
@@ -2922,6 +3031,7 @@ where
                     size,
                     Box::new(BufReader::new(file)),
                     file_digest.clone(),
+                    blob_compressor,
                 )
                 .await?;
                 Ok(vec![hash.clone()])
@@ -2949,22 +3059,23 @@ where
         });
     for (digest_function, batch) in batches {
         let fut = async move {
-            let mut re_request = names.batch_update_blobs(digest_function, vec![]);
+            let new_request = || names.batch_update_blobs(digest_function, vec![]);
+            let mut re_request = new_request();
+            let mut request_size = 0usize;
+            let mut blob_hashes = Vec::new();
             for blob in batch {
-                match blob {
+                let (digest, data) = match blob {
                     BatchUploadRequest::Blob(blob) => {
+                        let digest = blob.digest;
+                        let data = blob.blob;
                         validate_upload_blob(
-                            &blob.digest,
-                            &blob.blob,
+                            &digest,
+                            &data,
                             names
-                                .digest_function_of(&blob.digest)
+                                .digest_function_of(&digest)
                                 .map(DigestFunction::to_grpc),
                         )?;
-                        re_request.requests.push(Request {
-                            digest: Some(tdigest_to(&blob.digest)),
-                            data: blob.blob.clone(),
-                            compressor: compressor::Value::Identity as i32,
-                        });
+                        (digest, data)
                     }
                     BatchUploadRequest::File(file) => {
                         // These should be small files, so no need to use a buffered reader.
@@ -2980,28 +3091,39 @@ where
                                 .digest_function_of(&file.digest)
                                 .map(DigestFunction::to_grpc),
                         )?;
-
-                        re_request.requests.push(Request {
-                            digest: Some(tdigest_to(&file.digest)),
-                            data,
-                            compressor: compressor::Value::Identity as i32,
-                        });
+                        (file.digest, data)
                     }
+                };
+                let blob_compressor = compression_for_blob(
+                    batch_update_compressor,
+                    digest.size_in_bytes,
+                    remote_cache_compression_threshold,
+                );
+                let data = if let Some(compressor) = blob_compressor {
+                    compress_data(data, compressor).await.with_context(|| {
+                        format!("Failed to compress BatchUpdateBlobs request for `{digest}`")
+                    })?
+                } else {
+                    data
+                };
+                let additional_size = data.len();
+                if !re_request.requests.is_empty()
+                    && request_size + additional_size > max_total_batch_size
+                {
+                    blob_hashes.extend(send_batch_update_blobs(re_request, cas_f).await?);
+                    re_request = new_request();
+                    request_size = 0;
                 }
+                re_request.requests.push(Request {
+                    digest: Some(tdigest_to(&digest)),
+                    data,
+                    compressor: blob_compressor
+                        .map(|compressor| compressor.as_grpc())
+                        .unwrap_or(compressor::Value::Identity as i32),
+                });
+                request_size += additional_size;
             }
-            let blob_hashes = re_request
-                .requests
-                .iter()
-                .map(|x| x.digest.as_ref().unwrap().hash.clone())
-                .collect::<Vec<String>>();
-            let requested_digests = re_request
-                .requests
-                .iter()
-                .map(|x| x.digest.as_ref().unwrap().clone())
-                .collect::<Vec<_>>();
-
-            let response = cas_f(re_request).await?;
-            validate_batch_update_blobs_response(&requested_digests, &response)?;
+            blob_hashes.extend(send_batch_update_blobs(re_request, cas_f).await?);
             Ok(blob_hashes)
         };
         upload_futures.push(Box::pin(fut));
@@ -3146,6 +3268,33 @@ mod tests {
     use re_grpc_proto::build::bazel::remote::execution::v2::batch_update_blobs_response;
 
     use super::*;
+
+    async fn upload_impl<Byt, Cas>(
+        names: &BlobNames,
+        request: UploadRequest,
+        bystream_compressor: Option<Compressor>,
+        max_total_batch_size: usize,
+        max_concurrent_uploads: Option<usize>,
+        cas_f: impl Fn(BatchUpdateBlobsRequest) -> Cas + Sync + Send + Copy,
+        bystream_fut: impl Fn(ReceiverStream<WriteRequest>) -> Byt + Sync + Send + Copy,
+    ) -> anyhow::Result<UploadResponse>
+    where
+        Cas: Future<Output = anyhow::Result<BatchUpdateBlobsResponse>> + Send,
+        Byt: Future<Output = anyhow::Result<WriteResponse>> + Send,
+    {
+        super::upload_impl(
+            names,
+            request,
+            bystream_compressor,
+            None,
+            max_total_batch_size,
+            DEFAULT_REMOTE_CACHE_COMPRESSION_THRESHOLD,
+            max_concurrent_uploads,
+            cas_f,
+            bystream_fut,
+        )
+        .await
+    }
 
     const OP: &str = "operations/action-1";
 
@@ -3703,6 +3852,7 @@ mod tests {
             cas_ttl_secs: 0,
             find_missing_blobs_batch_size: 100,
             batch_read_zstd: false,
+            remote_cache_compression_threshold: DEFAULT_REMOTE_CACHE_COMPRESSION_THRESHOLD,
             retries: DEFAULT_RETRIES,
             retry_max_delay_ms: DEFAULT_RETRY_MAX_DELAY_MILLIS,
         }
@@ -4800,6 +4950,94 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn test_upload_batch_compressed() -> anyhow::Result<()> {
+        let blob = vec![1u8; DEFAULT_REMOTE_CACHE_COMPRESSION_THRESHOLD + 1];
+        let digest = digest_for_test_data(&blob);
+
+        super::upload_impl(
+            &BlobNames::sha256(None),
+            UploadRequest {
+                inlined_blobs_with_digest: Some(vec![InlinedBlobWithDigest {
+                    blob: blob.clone(),
+                    digest: digest.clone(),
+                    ..Default::default()
+                }]),
+                ..Default::default()
+            },
+            None,
+            Some(Compressor::Zstd),
+            100000,
+            DEFAULT_REMOTE_CACHE_COMPRESSION_THRESHOLD,
+            None,
+            |req| {
+                let digest = digest.clone();
+                let blob = blob.clone();
+                async move {
+                    assert_eq!(req.requests.len(), 1);
+                    assert_eq!(req.requests[0].compressor, compressor::Value::Zstd as i32);
+                    let decompressed = zstd_decompress_blob(&req.requests[0].data).await?;
+                    assert_eq!(decompressed, blob);
+                    Ok(BatchUpdateBlobsResponse {
+                        responses: vec![batch_update_blobs_response::Response {
+                            digest: Some(tdigest_to(&digest)),
+                            status: Some(Status::default()),
+                        }],
+                    })
+                }
+            },
+            |_req| async { panic!("A Bytestream upload should not be triggered") },
+        )
+        .await?;
+
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn test_upload_batch_compression_respects_threshold() -> anyhow::Result<()> {
+        let blob = vec![1u8; DEFAULT_REMOTE_CACHE_COMPRESSION_THRESHOLD - 1];
+        let digest = digest_for_test_data(&blob);
+
+        super::upload_impl(
+            &BlobNames::sha256(None),
+            UploadRequest {
+                inlined_blobs_with_digest: Some(vec![InlinedBlobWithDigest {
+                    blob: blob.clone(),
+                    digest: digest.clone(),
+                    ..Default::default()
+                }]),
+                ..Default::default()
+            },
+            None,
+            Some(Compressor::Zstd),
+            100000,
+            DEFAULT_REMOTE_CACHE_COMPRESSION_THRESHOLD,
+            None,
+            |req| {
+                let digest = digest.clone();
+                let blob = blob.clone();
+                async move {
+                    assert_eq!(req.requests.len(), 1);
+                    assert_eq!(
+                        req.requests[0].compressor,
+                        compressor::Value::Identity as i32
+                    );
+                    assert_eq!(req.requests[0].data, blob);
+                    Ok(BatchUpdateBlobsResponse {
+                        responses: vec![batch_update_blobs_response::Response {
+                            digest: Some(tdigest_to(&digest)),
+                            status: Some(Status::default()),
+                        }],
+                    })
+                }
+            },
+            |_req| async { panic!("A Bytestream upload should not be triggered") },
+        )
+        .await?;
+
+        Ok(())
+    }
+
+    #[tokio::test]
     async fn test_upload_large_named() -> anyhow::Result<()> {
         let blob_data = vec![
             1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18,
@@ -5286,11 +5524,13 @@ mod tests {
             ..Default::default()
         };
 
-        upload_impl(
+        super::upload_impl(
             &BlobNames::sha256(Some("instance")),
             req,
             Some(Compressor::Zstd),
+            None,
             1,
+            0,
             None,
             |_req| async move {
                 panic!("Not called");
@@ -5488,7 +5728,9 @@ async fn test_upload_compressed() -> anyhow::Result<()> {
         &BlobNames::sha256(Some("instance")),
         req,
         Some(Compressor::Zstd),
+        None,
         1,
+        DEFAULT_REMOTE_CACHE_COMPRESSION_THRESHOLD,
         None,
         |_req| async move {
             panic!("Not called");
