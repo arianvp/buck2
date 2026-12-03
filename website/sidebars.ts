@@ -132,6 +132,14 @@ export const sidebars: SidebarsConfig = {
           items: [
             {
               type: 'category' as const,
+              label: 'Android',
+              collapsed: false,
+              items: [
+                'users/languages/android/overview',
+              ],
+            },
+            {
+              type: 'category' as const,
               label: 'Go',
               collapsed: false,
               items: [
@@ -147,6 +155,14 @@ export const sidebars: SidebarsConfig = {
               collapsed: false,
               items: [
                 'users/languages/java/jvm_abis',
+              ],
+            },
+            {
+              type: 'category' as const,
+              label: 'Kotlin',
+              collapsed: false,
+              items: [
+                'users/languages/kotlin/overview',
               ],
             },
             {

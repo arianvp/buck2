@@ -44,6 +44,67 @@ interface BytecodeTransformer {
 }
 
 /**
+ * Removes the private method that [InlineBodyStage] adds to a class so that the backend numbers the
+ * class's `$WhenMappings` tables and cases as the full compile does. The method only replays that
+ * order; the full compile has no such method.
+ */
+class WhenMappingsOrderMethodRemover : BytecodeTransformer {
+  private val name = WHEN_MAPPINGS_ORDER_METHOD.toByteArray(Charsets.UTF_8)
+
+  override fun transform(bytes: ByteArray): ByteArray? {
+    // The name is in the constant pool of every class that has the method.
+    if (!containsBytes(bytes, name)) return null
+    val node = ClassNode()
+    ClassReader(bytes).accept(node, 0)
+    if (!node.methods.removeIf { it.name == WHEN_MAPPINGS_ORDER_METHOD }) return null
+    val writer = ClassWriter(0)
+    node.accept(writer)
+    return writer.toByteArray()
+  }
+}
+
+/**
+ * Whether [needle] occurs in [haystack]. ISO-8859-1 maps each byte to one char, so this is a byte
+ * search that runs in the JDK's `String.indexOf`, which is compiled by the time a plugin class
+ * loaded for this compilation is.
+ */
+internal fun containsBytes(haystack: ByteArray, needle: ByteArray): Boolean =
+    needle.isNotEmpty() &&
+        haystack.size >= needle.size &&
+        String(haystack, Charsets.ISO_8859_1).indexOf(String(needle, Charsets.ISO_8859_1)) >= 0
+
+/**
+ * Removes the private placeholder that [InlineBodyStage] adds before a kept inline function so that
+ * the backend numbers its local classes and lifted functions after those of earlier same-named
+ * bodies the source-only ABI does not keep, with the local functions the backend lifted out of it.
+ * The full compile has neither.
+ */
+class NumberingPlaceholderRemover : BytecodeTransformer {
+  private val marker = NUMBERING_PLACEHOLDER_MARKER.toByteArray(Charsets.UTF_8)
+
+  override fun transform(bytes: ByteArray): ByteArray? {
+    // The marker is in the constant pool of every class that has the placeholder: it names the
+    // placeholder's parameter in its LocalVariableTable.
+    if (!containsBytes(bytes, marker)) return null
+    val node = ClassNode()
+    ClassReader(bytes).accept(node, 0)
+    val removed =
+        node.methods.removeIf {
+          it.access and Opcodes.ACC_PRIVATE != 0 &&
+              (it.name.contains(NUMBERING_PLACEHOLDER_MARKER) ||
+                  (NUMBERING_PLACEHOLDER_DESCRIPTOR.matches(it.desc) &&
+                      it.localVariables.orEmpty().any { variable ->
+                        variable.name == NUMBERING_PLACEHOLDER_MARKER
+                      }))
+        }
+    if (!removed) return null
+    val writer = ClassWriter(0)
+    node.accept(writer)
+    return writer.toByteArray()
+  }
+}
+
+/**
  * Strips @Throws annotations from bytecode.
  *
  * K2 JVM backend writes @Throws to both the method's throws clause AND to
@@ -54,6 +115,8 @@ interface BytecodeTransformer {
  */
 class ThrowsAnnotationStripper : BytecodeTransformer {
   override fun transform(bytes: ByteArray): ByteArray? {
+    // An annotation's descriptor is in the constant pool of every class that it annotates.
+    if (THROWS_DESCRIPTORS.none { containsBytes(bytes, it) }) return null
     val reader = ClassReader(bytes)
     val writer = ClassWriter(0) // Don't compute frames/maxs, just copy
 
@@ -137,6 +200,11 @@ class ThrowsAnnotationStripper : BytecodeTransformer {
     reader.accept(visitor, 0)
     return if (found) writer.toByteArray() else null
   }
+
+  private companion object {
+    val THROWS_DESCRIPTORS =
+        listOf("Lkotlin/jvm/Throws;", "Lkotlin/Throws;").map { it.toByteArray(Charsets.UTF_8) }
+  }
 }
 
 /**
@@ -157,7 +225,13 @@ class PrivateMetadataStripper : BytecodeTransformer {
   private val privateVisibilities =
       setOf(Visibility.PRIVATE, Visibility.PRIVATE_TO_THIS, Visibility.LOCAL)
 
-  override fun transform(bytes: ByteArray): ByteArray? {
+  override fun transform(bytes: ByteArray): ByteArray? = transform(bytes) {}
+
+  /**
+   * As [transform], and passes [onMetadata] the metadata of the class that this returns (the input
+   * class when this returns null), when this read it.
+   */
+  fun transform(bytes: ByteArray, onMetadata: (KotlinClassMetadata) -> Unit): ByteArray? {
     val reader = ClassReader(bytes)
 
     // First pass: collect metadata annotation values
@@ -276,6 +350,7 @@ class PrivateMetadataStripper : BytecodeTransformer {
 
     // If nothing was modified, skip rewriting the class file
     if (!modified) {
+      onMetadata(metadata)
       return null
     }
 
@@ -328,6 +403,7 @@ class PrivateMetadataStripper : BytecodeTransformer {
         }
 
     reader.accept(visitor, 0)
+    onMetadata(metadata)
     return writer.toByteArray()
   }
 }
@@ -341,6 +417,8 @@ class PrivateMetadataStripper : BytecodeTransformer {
  */
 class SuspendInlineDispatchStubber : BytecodeTransformer {
   override fun transform(bytes: ByteArray): ByteArray? {
+    // The name of every `$$forInline` twin is in the constant pool of its class.
+    if (!containsBytes(bytes, FOR_INLINE_SUFFIX_BYTES)) return null
     val node = ClassNode()
     ClassReader(bytes).accept(node, 0)
     // The inliner copies local and anonymous classes (which have an EnclosingMethod attribute) to
@@ -384,6 +462,64 @@ class SuspendInlineDispatchStubber : BytecodeTransformer {
 
   private companion object {
     const val FOR_INLINE_SUFFIX = "\$\$forInline"
+    val FOR_INLINE_SUFFIX_BYTES = FOR_INLINE_SUFFIX.toByteArray(Charsets.UTF_8)
+  }
+}
+
+/**
+ * A kept inline-body numbering donor to stub post-codegen, identified by the internal name of its
+ * owner class and its JVM name and descriptor.
+ */
+data class DonorMethod(val owner: String, val name: String, val desc: String)
+
+/**
+ * Stubs the methods InlineBodyStage lowered real for their numbering side effect.
+ *
+ * A kept body behind a same-named donor numbers its local classes as in a full compile only when
+ * the donor's inlined content lowers with it. The donor method itself must not ship: it is not a
+ * kept inline body, so it is replaced with `aconst_null; athrow` exactly as a class ABI stubs a
+ * non-ABI method. An empty donor set leaves every class unchanged.
+ */
+class NumberingDonorStubber : BytecodeTransformer {
+  var donors: Set<DonorMethod> = emptySet()
+
+  private val consumed = HashSet<DonorMethod>()
+
+  /** Recorded donors no class file matched: their real bodies would ship silently. */
+  fun unmatched(): Set<DonorMethod> = donors - consumed
+
+  override fun transform(bytes: ByteArray): ByteArray? {
+    if (donors.isEmpty()) {
+      return null
+    }
+    val node = ClassNode()
+    ClassReader(bytes).accept(node, 0)
+    var stubbed = false
+    for (method in node.methods) {
+      if (DonorMethod(node.name, method.name, method.desc) !in donors) {
+        continue
+      }
+      consumed += DonorMethod(node.name, method.name, method.desc)
+      val static = method.access and Opcodes.ACC_STATIC != 0
+      method.instructions =
+          InsnList().apply {
+            add(InsnNode(Opcodes.ACONST_NULL))
+            add(InsnNode(Opcodes.ATHROW))
+          }
+      method.tryCatchBlocks = mutableListOf()
+      method.localVariables = null
+      method.visibleLocalVariableAnnotations = null
+      method.invisibleLocalVariableAnnotations = null
+      method.maxStack = 1
+      method.maxLocals = (Type.getArgumentsAndReturnSizes(method.desc) shr 2) - if (static) 1 else 0
+      stubbed = true
+    }
+    if (!stubbed) {
+      return null
+    }
+    val writer = ClassWriter(0)
+    node.accept(writer)
+    return writer.toByteArray()
   }
 }
 
@@ -404,14 +540,21 @@ class SuspendInlineDispatchStubber : BytecodeTransformer {
  * readable Kotlin metadata.
  */
 class StubLineNumberStripper : BytecodeTransformer {
-  override fun transform(bytes: ByteArray): ByteArray? {
+  override fun transform(bytes: ByteArray): ByteArray? = transform(bytes, metadata = null)
+
+  /**
+   * As [transform], with the Kotlin [metadata] of the class when the caller has already read it.
+   */
+  fun transform(bytes: ByteArray, metadata: KotlinClassMetadata?): ByteArray? {
+    // The attribute's name is in the constant pool of every class with a line number.
+    if (!containsBytes(bytes, LINE_NUMBER_TABLE)) return null
     val node = ClassNode()
     ClassReader(bytes).accept(node, 0)
     // Only local and anonymous classes have an EnclosingMethod attribute.
     if (node.outerClass != null) {
       return null
     }
-    val isKept = keptInlineMethodPredicate(node) ?: return null
+    val isKept = keptInlineMethodPredicate(node, metadata) ?: return null
     var stripped = false
     for (method in node.methods) {
       if (isKept(method.name, method.desc)) {
@@ -438,8 +581,11 @@ class StubLineNumberStripper : BytecodeTransformer {
    * function or accessor, or the `$default` or `$$forInline` method of one. Null leaves the class
    * unchanged.
    */
-  internal fun keptInlineMethodPredicate(node: ClassNode): ((String, String) -> Boolean)? {
-    val inline = inlineSignatures(node) ?: return null
+  internal fun keptInlineMethodPredicate(
+      node: ClassNode,
+      metadata: KotlinClassMetadata? = null,
+  ): ((String, String) -> Boolean)? {
+    val inline = inlineSignatures(node, metadata ?: readMetadata(node)) ?: return null
     val signatures = inline.mapTo(HashSet()) { it.name + it.descriptor }
     val names = inline.mapTo(HashSet()) { it.name }
     return { name, descriptor ->
@@ -449,9 +595,12 @@ class StubLineNumberStripper : BytecodeTransformer {
   }
 
   /** The inline functions and accessors of [node], or null to leave the class unchanged. */
-  private fun inlineSignatures(node: ClassNode): Set<JvmMethodSignature>? {
+  private fun inlineSignatures(
+      node: ClassNode,
+      metadata: KotlinClassMetadata?,
+  ): Set<JvmMethodSignature>? {
     val container: KmDeclarationContainer =
-        when (val metadata = readMetadata(node)) {
+        when (metadata) {
           is KotlinClassMetadata.Class -> metadata.kmClass
           is KotlinClassMetadata.FileFacade -> metadata.kmPackage
           is KotlinClassMetadata.MultiFileClassPart -> metadata.kmPackage
@@ -491,6 +640,7 @@ class StubLineNumberStripper : BytecodeTransformer {
 
   private companion object {
     val VARIANT_SUFFIXES = listOf("\$default", "\$\$forInline")
+    val LINE_NUMBER_TABLE = "LineNumberTable".toByteArray(Charsets.UTF_8)
   }
 }
 

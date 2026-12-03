@@ -143,6 +143,106 @@ pub fn command_only_log(dir: &Path, result: CommandOnlyResult, phases: bool) -> 
 
 const T0: i64 = 1_700_000_000; // seconds
 
+/// How the command of an [`invocation_only_log`] was started.
+pub struct Start<'a> {
+    /// The command line, program name first.
+    pub args: &'a [&'a str],
+    pub working_dir: &'a str,
+    pub at: std::time::SystemTime,
+    /// Who the log says ran the command, in the event that starts it. A log that does not say
+    /// has no such event.
+    pub user: Option<&'a str>,
+}
+
+fn invocation(trace_id: &str, start: &Start<'_>) -> buck2_data::Invocation {
+    buck2_data::Invocation {
+        command_line_args: start.args.iter().map(|arg| (*arg).to_owned()).collect(),
+        working_dir: start.working_dir.to_owned(),
+        trace_id: Some(trace_id.to_owned()),
+        start_time: Some(start.at.into()),
+        ..Default::default()
+    }
+}
+
+/// The start of a log: its invocation header, and the event that starts its command when the
+/// log says who ran it.
+fn started(trace_id: &str, start: &Start<'_>) -> Vec<u8> {
+    use buck2_cli_proto::command_progress::Progress;
+    let mut log = invocation(trace_id, start).encode_length_delimited_to_vec();
+    if let Some(user) = start.user {
+        let command = buck2_data::CommandStart {
+            metadata: [("username".to_owned(), user.to_owned())].into(),
+            ..Default::default()
+        };
+        log.extend(frame(Progress::Event(Box::new(buck2_data::BuckEvent {
+            timestamp: Some(start.at.into()),
+            trace_id: trace_id.to_owned(),
+            span_id: 1,
+            parent_id: 0,
+            data: Some(span_start(buck2_data::span_start_event::Data::Command(
+                command,
+            ))),
+        }))));
+    }
+    log
+}
+
+/// An event log that holds only its start, as the log of a command that has only just started
+/// does: its invocation header, and the event that starts the command when `start` says who ran
+/// it. Enough for what reads how a command was started.
+pub fn invocation_only_log(path: &Path, trace_id: &str, start: &Start<'_>) {
+    std::fs::write(path, started(trace_id, start)).expect("test fixture dir must be writable");
+}
+
+/// How the command of a [`finished_log`] ended, and how big its log is.
+pub struct End {
+    pub succeeded: bool,
+    /// The size of the log, to within a few bytes. Output the command is taken to have printed
+    /// fills the room the other records leave.
+    pub bytes: u64,
+}
+
+/// An event log of a command that ran to its end and did nothing on the way: its invocation
+/// header, what it printed, and its result. Enough for what reads how a command was started and
+/// how it ended.
+pub fn finished_log(path: &Path, trace_id: &str, start: &Start<'_>, end: &End) {
+    use buck2_cli_proto::command_progress::Progress;
+    use buck2_cli_proto::command_result::Result as R;
+    let header = started(trace_id, start);
+    let result = frame(Progress::Result(Box::new(buck2_cli_proto::CommandResult {
+        result: Some(if end.succeeded {
+            R::BuildResponse(Default::default())
+        } else {
+            R::Error(buck2_data::ErrorReport {
+                message: "the build failed".to_owned(),
+                ..Default::default()
+            })
+        }),
+        ..Default::default()
+    })));
+    let room = (end.bytes as usize).saturating_sub(header.len() + result.len());
+    std::fs::write(path, [header, printed(room), result].concat())
+        .expect("test fixture dir must be writable");
+}
+
+/// A record of at most `room` bytes: output the command printed.
+fn printed(room: usize) -> Vec<u8> {
+    use buck2_cli_proto::command_progress::Progress;
+    use buck2_cli_proto::partial_result::PartialResult as P;
+    let record = |bytes: usize| {
+        frame(Progress::PartialResult(Box::new(
+            buck2_cli_proto::PartialResult {
+                partial_result: Some(P::StdoutBytes(buck2_cli_proto::StdoutBytes {
+                    data: vec![0; bytes],
+                })),
+            },
+        )))
+    };
+    // the record's own framing takes a few bytes of the room
+    let framing = record(room).len() - room;
+    record(room.saturating_sub(framing))
+}
+
 fn ts(off_us: i64) -> ::prost_types::Timestamp {
     ::prost_types::Timestamp {
         seconds: T0 + off_us / 1_000_000,

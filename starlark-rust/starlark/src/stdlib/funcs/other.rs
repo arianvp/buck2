@@ -20,6 +20,7 @@
 
 use std::cmp::Ordering;
 
+use either::Either;
 use starlark_derive::starlark_module;
 
 use crate as starlark;
@@ -31,6 +32,7 @@ use crate::values::Heap;
 use crate::values::Value;
 use crate::values::ValueError;
 use crate::values::ValueOf;
+use crate::values::bytes::StarlarkBytes;
 use crate::values::list::AllocList;
 use crate::values::tuple::StarlarkTuple;
 use crate::values::typing::StarlarkIter;
@@ -109,6 +111,13 @@ fn try_merge_sort<T: Copy, E>(
     Ok(())
 }
 
+/// 32-bit FNV-1a.
+fn fnv1a_32(bytes: &[u8]) -> u32 {
+    bytes.iter().fold(0x811c9dc5, |hash: u32, b| {
+        (hash ^ *b as u32).wrapping_mul(0x01000193)
+    })
+}
+
 #[starlark_module]
 pub(crate) fn register_other(builder: &mut GlobalsBuilder) {
     /// fail: fail the execution
@@ -156,7 +165,7 @@ pub(crate) fn register_other(builder: &mut GlobalsBuilder) {
         #[starlark(require = pos)] x: ValueOf<'v, StarlarkIter<Value<'v>>>,
         heap: Heap<'v>,
     ) -> starlark::Result<bool> {
-        for i in x.to_value().iterate(heap)? {
+        for i in x.iterate(heap)? {
             if i.to_bool() {
                 return Ok(true);
             }
@@ -186,7 +195,7 @@ pub(crate) fn register_other(builder: &mut GlobalsBuilder) {
         #[starlark(require = pos)] x: ValueOf<'v, StarlarkIter<Value<'v>>>,
         heap: Heap<'v>,
     ) -> starlark::Result<bool> {
-        for i in x.to_value().iterate(heap)? {
+        for i in x.iterate(heap)? {
             if !i.to_bool() {
                 return Ok(false);
             }
@@ -236,7 +245,6 @@ pub(crate) fn register_other(builder: &mut GlobalsBuilder) {
         heap: Heap<'v>,
     ) -> starlark::Result<impl AllocValue<'v>> {
         let v = it
-            .to_value()
             .iterate(heap)?
             .enumerate()
             .map(move |(k, v)| (k as i64 + start as i64, v));
@@ -294,27 +302,32 @@ pub(crate) fn register_other(builder: &mut GlobalsBuilder) {
 
     /// [hash](
     /// https://github.com/bazelbuild/starlark/blob/master/spec.md#hash
-    /// ): returns the hash number of a value.
+    /// ): returns the hash number of a string or of bytes.
     ///
     /// `hash(x)` returns an integer hash value for x such that `x == y`
     /// implies `hash(x) == hash(y)`.
     ///
-    /// `hash` fails if x, or any value upon which its hash depends, is
-    /// unhashable.
+    /// The hash of a string is that of `java.lang.String.hashCode`, and the hash of
+    /// bytes is 32-bit FNV-1a, so both are the same across implementations.
     ///
     /// ```
     /// # starlark::assert::all_true(r#"
     /// hash("hello") != hash("world")
+    /// hash(b"hello") != hash(b"world")
     /// # "#);
     /// ```
     #[starlark(speculative_exec_safe)]
-    fn hash(#[starlark(require = pos)] a: &str) -> anyhow::Result<i32> {
+    fn hash<'v>(
+        #[starlark(require = pos)] a: Either<&'v str, &'v StarlarkBytes>,
+    ) -> anyhow::Result<i64> {
+        let a = match a {
+            Either::Left(a) => a,
+            Either::Right(a) => return Ok(fnv1a_32(a.as_bytes()) as i64),
+        };
         // From the starlark spec:
         // > the hash function for strings is the same as that implemented by java.lang.String.hashCode,
         // > a simple polynomial accumulator over the UTF-16 transcoding of the string:
         // > `s[0]*31^(n-1) + s[1]*31^(n-2) + ... + s[n-1]`
-        // As per spec the function should only support string and bytes types.
-        // We don't have support for bytes, so parameter is forced to be a string.
 
         // Most strings are ASCII strings, try them first.
         #[allow(clippy::never_loop)]
@@ -326,12 +339,12 @@ pub(crate) fn register_other(builder: &mut GlobalsBuilder) {
                 }
                 hash = hash.wrapping_mul(31i32).wrapping_add(b as i32);
             }
-            return Ok(hash);
+            return Ok(hash as i64);
         }
 
         Ok(a.encode_utf16().fold(0i32, |hash: i32, c: u16| {
             31i32.wrapping_mul(hash).wrapping_add(c as i32)
-        }))
+        }) as i64)
     }
 
     /// [len](
@@ -380,7 +393,7 @@ pub(crate) fn register_other(builder: &mut GlobalsBuilder) {
         #[starlark(require = pos)] a: ValueOf<'v, StarlarkIter<Value<'v>>>,
         heap: Heap<'v>,
     ) -> starlark::Result<AllocList<Vec<Value<'v>>>> {
-        let mut v: Vec<Value> = a.to_value().iterate(heap)?.collect();
+        let mut v: Vec<Value> = a.iterate(heap)?.collect();
         v.reverse();
         Ok(AllocList(v))
     }
@@ -415,7 +428,7 @@ pub(crate) fn register_other(builder: &mut GlobalsBuilder) {
         #[starlark(require = named, default = false)] reverse: bool,
         eval: &mut Evaluator<'v, '_, '_>,
     ) -> starlark::Result<AllocList<impl IntoIterator<Item = Value<'v>> + use<'v>>> {
-        let it = x.to_value().iterate(eval.heap())?;
+        let it = x.iterate(eval.heap())?;
         let mut it: Vec<(Value, Value)> = match key {
             None => it.map(|x| (x, x)).collect(),
             Some(key) => {

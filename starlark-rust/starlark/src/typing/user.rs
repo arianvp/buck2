@@ -23,25 +23,20 @@ use allocative::Allocative;
 use dupe::Dupe;
 use mini_map::MiniFixedSortedMap;
 use pagable::Pagable;
-use pagable::pagable_typetag;
 use starlark_syntax::codemap::Span;
 
 use crate::typing::Ty;
 use crate::typing::TyBasic;
-use crate::typing::TypingBinOp;
 use crate::typing::TypingOracleCtx;
 use crate::typing::call_args::TyCallArgs;
 use crate::typing::callable::TyCallable;
-use crate::typing::custom::TyCustomDyn;
-use crate::typing::custom::TyCustomImpl;
-use crate::typing::error::InternalError;
 use crate::typing::error::TypingNoContextError;
 use crate::typing::error::TypingNoContextOrInternalError;
 use crate::typing::error::TypingOrInternalError;
 use crate::typing::starlark_value::TyStarlarkValue;
 use crate::values::types::type_instance_id::TypeInstanceId;
 use crate::values::typing::type_compiled::alloc::TypeMatcherAlloc;
-use crate::values::typing::type_compiled::type_matcher_factory::TypeMatcherFactory;
+use crate::values::typing::type_compiled::matchers::UserTypeMatcher;
 
 #[derive(Debug, thiserror::Error)]
 enum TyUserError {
@@ -71,52 +66,12 @@ impl TyUserIndex {
     }
 }
 
-/// Fields of the struct.
-#[derive(Allocative, Debug, Ord, PartialOrd, Eq, PartialEq, Hash, Pagable)]
-pub struct TyUserFields {
-    /// Known fields.
-    pub known: MiniFixedSortedMap<String, Ty>,
-    /// Are there unknown fields?
-    /// Unknown fields are possible if this type represents an abstract type like a provider.
-    pub unknown: bool,
-}
-
-impl Default for TyUserFields {
-    fn default() -> Self {
-        // Safe default: assuming the type is not abstract,
-        // so fields are provided by `TyStarlarkValue`.
-        Self::no_fields()
-    }
-}
-
-impl TyUserFields {
-    /// No fields.
-    pub fn no_fields() -> TyUserFields {
-        TyUserFields {
-            known: MiniFixedSortedMap::new(),
-            unknown: false,
-        }
-    }
-
-    /// All fields are not known.
-    pub fn unknown() -> TyUserFields {
-        TyUserFields {
-            known: MiniFixedSortedMap::new(),
-            unknown: true,
-        }
-    }
-}
-
 /// Optional parameters to [`TyUser::new`].
 #[derive(Default)]
 // This should be `#[non_exhaustive]`, but Rust does not allow initializing it with `..default()`.
 pub struct TyUserParams {
-    /// Super types for this type (`base` is included in this list implicitly).
-    pub supertypes: Vec<TyBasic>,
-    /// Runtime type matcher for this type (use `TyStarlarkValue` matcher if not specified).
-    pub matcher: Option<TypeMatcherFactory>,
-    /// Custom fields for this type (use `TyStarlarkValue` fields if not specified).
-    pub fields: TyUserFields,
+    /// The fields of a value of this type, by name, besides the members of `base`.
+    pub fields: MiniFixedSortedMap<String, Ty>,
     /// Set if more precise callable signature is known than `base` provides.
     pub callable: Option<TyCallable>,
     /// Set if more precise index signature is known than `base` provides.
@@ -127,19 +82,15 @@ pub struct TyUserParams {
     pub _non_exhaustive: (),
 }
 
-/// Type description for arbitrary type.
+/// A user-defined type: the values of one Starlark type, its base, that have one id, and what
+/// is known of them that the base does not say. A record type is one: its base is `record`.
 #[derive(Allocative, Debug, derive_more::Display, Pagable)]
 #[display("{}", name)]
-#[pagable_typetag(TyCustomDyn)]
 pub struct TyUser {
     name: String,
-    /// Base type for this custom type, e.g. generic record for record with known fields.
     base: TyStarlarkValue,
-    /// Super types for this type (`base` is included in this list implicitly).
-    supertypes: Vec<TyBasic>,
-    matcher: Option<TypeMatcherFactory>,
     id: TypeInstanceId,
-    fields: TyUserFields,
+    fields: MiniFixedSortedMap<String, Ty>,
     /// Set if more precise callable signature is known than `base` provides.
     callable: Option<TyCallable>,
     /// Set if more precise index signature is known than `base` provides.
@@ -157,8 +108,6 @@ impl TyUser {
         params: TyUserParams,
     ) -> crate::Result<TyUser> {
         let TyUserParams {
-            supertypes,
-            matcher,
             fields,
             callable,
             index,
@@ -183,8 +132,6 @@ impl TyUser {
         Ok(TyUser {
             name,
             base,
-            supertypes,
-            matcher,
             id,
             fields,
             callable,
@@ -195,7 +142,7 @@ impl TyUser {
 }
 
 impl TyUser {
-    /// The type whose values this type's are.
+    /// The Starlark type whose values this type's are.
     pub(crate) fn base(&self) -> TyStarlarkValue {
         self.base
     }
@@ -228,28 +175,22 @@ impl Hash for TyUser {
     }
 }
 
-impl TyCustomImpl for TyUser {
-    fn as_name(&self) -> Option<&str> {
-        Some(&self.name)
+impl TyUser {
+    pub(crate) fn name(&self) -> &str {
+        &self.name
     }
 
-    fn attribute(&self, attr: &str) -> Result<Ty, TypingNoContextError> {
+    pub(crate) fn attribute(&self, attr: &str) -> Result<Ty, TypingNoContextError> {
         match self.base.attr_from_methods(attr) {
             Ok(ty) => Ok(ty),
-            _ => match self.fields.known.get(attr) {
+            _ => match self.fields.get(attr) {
                 Some(ty) => Ok(ty.dupe()),
-                None => {
-                    if self.fields.unknown {
-                        Ok(Ty::any())
-                    } else {
-                        Err(TypingNoContextError)
-                    }
-                }
+                None => Err(TypingNoContextError),
             },
         }
     }
 
-    fn index(
+    pub(crate) fn index(
         &self,
         item: &TyBasic,
         ctx: &TypingOracleCtx,
@@ -264,7 +205,7 @@ impl TyCustomImpl for TyUser {
         }
     }
 
-    fn iter_item(&self) -> Result<Ty, TypingNoContextError> {
+    pub(crate) fn iter_item(&self) -> Result<Ty, TypingNoContextError> {
         if let Some(iter_item) = &self.iter_item {
             Ok(iter_item.dupe())
         } else {
@@ -272,24 +213,7 @@ impl TyCustomImpl for TyUser {
         }
     }
 
-    fn bin_op(
-        &self,
-        bin_op: TypingBinOp,
-        rhs: &TyBasic,
-        ctx: &TypingOracleCtx,
-    ) -> Result<Ty, TypingNoContextOrInternalError> {
-        self.base.bin_op(bin_op, rhs, ctx)
-    }
-
-    fn as_callable(&self) -> Option<TyCallable> {
-        if self.base.is_callable() {
-            Some(TyCallable::any())
-        } else {
-            None
-        }
-    }
-
-    fn validate_call(
+    pub(crate) fn validate_call(
         &self,
         span: Span,
         args: &TyCallArgs,
@@ -302,28 +226,12 @@ impl TyCustomImpl for TyUser {
         }
     }
 
-    fn matcher<T: TypeMatcherAlloc>(&self, factory: T) -> T::Result {
-        match &self.matcher {
-            Some(matcher) => factory.from_type_matcher_factory(matcher),
-            None => self.base.matcher(factory),
+    pub(crate) fn matcher<T: TypeMatcherAlloc>(&self, factory: T) -> T::Result {
+        if self.base.has_instance_ids() {
+            factory.alloc(UserTypeMatcher::new(self.base, self.id))
+        } else {
+            self.base.matcher(factory)
         }
-    }
-
-    fn intersects(x: &Self, y: &Self) -> bool {
-        x == y
-    }
-
-    fn intersects_with(
-        &self,
-        other: &TyBasic,
-        _ctx: TypingOracleCtx,
-    ) -> Result<bool, InternalError> {
-        if let TyBasic::StarlarkValue(other) = other {
-            if self.base == *other {
-                return Ok(true);
-            }
-        }
-        Ok(self.supertypes.iter().any(|x| x == other))
     }
 }
 
@@ -334,7 +242,6 @@ mod tests {
     use starlark_derive::NoSerialize;
     use starlark_derive::ProvidesStaticType;
     use starlark_derive::StarlarkPagable;
-    use starlark_derive::StarlarkPagablePanic;
     use starlark_derive::starlark_module;
     use starlark_derive::starlark_value;
 
@@ -350,28 +257,12 @@ mod tests {
     use crate::typing::callable::TyCallable;
     use crate::typing::user::TyUserParams;
     use crate::values::Heap;
+    use crate::values::StarlarkTypeExpr;
     use crate::values::StarlarkValue;
     use crate::values::Value;
     use crate::values::ValueOf;
+    use crate::values::namespace::Namespace;
     use crate::values::typing::TypeInstanceId;
-
-    #[derive(
-        Debug,
-        derive_more::Display,
-        ProvidesStaticType,
-        Allocative,
-        NoSerialize,
-        StarlarkPagablePanic
-    )]
-    #[display("plant")]
-    enum AbstractPlant {}
-
-    #[starlark_value(type = "plant")]
-    impl<'v> StarlarkValue<'v> for AbstractPlant {
-        fn get_type_starlark_repr() -> Ty {
-            Ty::starlark_value::<Self>()
-        }
-    }
 
     #[derive(
         Debug,
@@ -392,12 +283,8 @@ mod tests {
 
     #[starlark_value(type = "fruit_callable")]
     impl<'v> StarlarkValue<'v> for FruitCallable {
-        fn get_type_starlark_repr() -> Ty {
-            Ty::starlark_value::<Self>()
-        }
-
-        fn typechecker_ty(this: &Self) -> Option<Ty> {
-            Some(this.ty_fruit_callable.dupe())
+        fn value_ty(this: &Self) -> Ty {
+            this.ty_fruit_callable.dupe()
         }
 
         fn eval_type(this: &Self) -> Option<Ty> {
@@ -426,11 +313,7 @@ mod tests {
     }
 
     #[starlark_value(type = "fruit")]
-    impl<'v> StarlarkValue<'v> for Fruit {
-        fn get_type_starlark_repr() -> Ty {
-            Ty::starlark_value::<Fruit>()
-        }
-    }
+    impl<'v> StarlarkValue<'v> for Fruit {}
 
     /// Value whose static type is a `TyUser`, and whose base only supports `+`, with a value
     /// of the same type.
@@ -447,8 +330,8 @@ mod tests {
 
     #[starlark_value(type = "coin")]
     impl<'v> StarlarkValue<'v> for Coin {
-        fn get_type_starlark_repr() -> Ty {
-            Ty::custom(
+        fn starlark_type_repr() -> Ty {
+            Ty::user(
                 TyUser::new(
                     "Coin".to_owned(),
                     TyStarlarkValue::new::<Coin>(),
@@ -467,18 +350,13 @@ mod tests {
     #[starlark_module]
     fn globals(globals: &mut GlobalsBuilder) {
         fn fruit<'v>(name: &str, heap: Heap<'v>) -> starlark::Result<ValueOf<'v, FruitCallable>> {
-            let ty_fruit = Ty::custom(TyUser::new(
+            let ty_fruit = Ty::user(TyUser::new(
                 name.to_owned(),
                 TyStarlarkValue::new::<Fruit>(),
                 TypeInstanceId::for_test(&("fruit", name)),
-                TyUserParams {
-                    supertypes: AbstractPlant::get_type_starlark_repr()
-                        .iter_union()
-                        .to_vec(),
-                    ..TyUserParams::default()
-                },
+                TyUserParams::default(),
             )?);
-            let ty_fruit_callable = Ty::custom(TyUser::new(
+            let ty_fruit_callable = Ty::user(TyUser::new(
                 format!("fruit[{name}]"),
                 TyStarlarkValue::new::<FruitCallable>(),
                 TypeInstanceId::for_test(&("fruit_callable", name)),
@@ -505,24 +383,38 @@ mod tests {
         fn mk_coin<'v>() -> anyhow::Result<ValueOf<'v, Coin>> {
             panic!("not needed in test")
         }
-
-        globals.type_symbol_as::<AbstractPlant>("Plant");
     }
 
+    /// Where a user-defined type is printed among the alternatives of a union.
     #[test]
-    fn test_intersect_with_abstract_type() {
-        let mut a = Assert::new();
-        a.globals_add(globals);
-        a.pass(
-            r#"
-Apple = fruit("apple")
+    fn test_place_in_union() {
+        fn user(name: &str) -> Ty {
+            Ty::user(
+                TyUser::new(
+                    name.to_owned(),
+                    TyStarlarkValue::new::<Fruit>(),
+                    TypeInstanceId::for_test(&name),
+                    TyUserParams::default(),
+                )
+                .unwrap(),
+            )
+        }
 
-def make_apple() -> Apple:
-    return Apple()
-
-def make_plant() -> Plant:
-    return make_apple()
-"#,
+        let union = Ty::unions(vec![
+            Ty::set(Ty::int()),
+            Namespace::starlark_type_repr(),
+            user("pear"),
+            user("apple"),
+            Ty::any_struct(),
+            Ty::function(ParamSpec::empty(), Ty::none()),
+            Ty::dict(Ty::int(), Ty::string()),
+            Ty::starlark_value::<Fruit>(),
+            Ty::int(),
+        ]);
+        assert_eq!(
+            union.to_string(),
+            "fruit | int | dict[int, str] | def() -> None | struct(..) | apple | pear \
+             | namespace(..) | set[int]"
         );
     }
 

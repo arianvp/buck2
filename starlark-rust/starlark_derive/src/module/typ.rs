@@ -24,19 +24,30 @@ use syn::Expr;
 use syn::Type;
 use syn::spanned::Spanned;
 
-use crate::module::parse::ModuleKind;
 use crate::module::simple_param::SimpleParam;
 use crate::module::util::is_type_name;
 
 #[derive(Debug)]
 pub(crate) struct StarModule {
-    pub(crate) module_kind: ModuleKind,
     /// The input `ItemFn`, with the body replaced by an empty block, and the one parameter having
     /// been renamed to `globals_builder`
     pub(crate) input: syn::ItemFn,
     pub(crate) docstring: Option<String>,
     pub(crate) stmts: Vec<StarStmt>,
     pub(crate) generics: StarGenerics,
+}
+
+/// A `#[starlark_methods] static NAME: MemberTable<T> = { .. };`.
+#[derive(Debug)]
+pub(crate) struct StarTable {
+    /// The attributes of the `static`, its doc comment among them.
+    pub(crate) attrs: Vec<Attribute>,
+    pub(crate) vis: syn::Visibility,
+    pub(crate) name: Ident,
+    /// The type of the `static` as it is written: `MemberTable<T>`.
+    pub(crate) ty: syn::TypePath,
+    /// The methods and attributes.
+    pub(crate) members: Vec<StarStmt>,
 }
 
 /// The generics the user provided on the starlark module
@@ -146,7 +157,6 @@ pub(crate) struct StarAttr {
     pub attrs: Vec<Attribute>,
     /// `anyhow::Result<T>`.
     pub return_type: Type,
-    pub speculative_exec_safe: bool,
     pub body: Block,
     pub docstring: Option<String>,
 }
@@ -165,17 +175,23 @@ pub(crate) enum StarArgPassStyle {
     Kwargs,
 }
 
-/// Method `this` parameter, always first.
+/// The `this` parameter of a member of a `MemberTable<T>`, always first.
 #[derive(Debug, Clone)]
 pub(crate) struct ThisParam {
     pub(crate) param: SimpleParam,
+    /// `T`, with `'v` for its lifetimes. The receiver is declared with a conversion from it.
+    pub(crate) table_type: Type,
 }
 
 impl ThisParam {
     pub(crate) fn render_prepare(&self, target: &syn::Ident, value: &syn::Ident) -> syn::Stmt {
         let ty = &self.param.ty;
-        syn::parse_quote! {
-            let #target: #ty = starlark::__derive_refs::parse_args::check_this(#value)?;
+        let table_type = &self.table_type;
+        // Spanned to the parameter's type, which is what a receiver that is not a conversion
+        // from the table's type is an error about.
+        syn::parse_quote_spanned! { ty.span() =>
+            let #target: #ty =
+                starlark::__derive_refs::parse_args::this_of::<#table_type, #ty, _, _>(#value)?;
         }
     }
 }

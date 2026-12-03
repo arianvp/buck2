@@ -32,6 +32,7 @@ use serde_json::json;
 // `page_out_started` enum field as its integer value (see data.proto).
 const PAGE_OUT_STARTED_STARTED: i64 = 1;
 const PAGE_OUT_STARTED_DISABLED: i64 = 2;
+const PAGE_OUT_STARTED_ALREADY_RUNNING: i64 = 6;
 const PAGE_OUT_STARTED_COMMAND_OPTED_OUT: i64 = 7;
 const PAGE_OUT_STARTED_DISABLED_AFTER_ERROR: i64 = 9;
 
@@ -175,7 +176,7 @@ use Setting::Bool;
 use Setting::Str;
 
 fn hydration_settings(buck: &Buck, settings: &[(&str, Setting)]) -> anyhow::Result<()> {
-    // Written to the home `.bucksettings.local.toml`, which outranks the
+    // Written to the repo-local `.bucksettings.local.toml`, which outranks the
     // fixture's repo `.bucksettings.toml` (`enable_paging`, `page_out_on_idle`,
     // `page_out_min_free_disk_gb`) key by key.
     //
@@ -199,7 +200,7 @@ fn hydration_settings(buck: &Buck, settings: &[(&str, Setting)]) -> anyhow::Resu
         });
     }
     std::fs::write(
-        buck.settings_home_dir().join(".bucksettings.local.toml"),
+        buck.cwd().join(".bucksettings.local.toml"),
         lines.join("\n") + "\n",
     )?;
     Ok(())
@@ -626,6 +627,13 @@ async fn test_evict_drops_values_rows_already_hold(buck: &Buck) -> anyhow::Resul
     );
     assert_eq!(count(&rows[0]["command_evictions"])?, 1);
     assert_eq!(count(&rows[0]["command_evicted_count"])?, read_back);
+    assert_eq!(count(&rows[0]["daemon_first_evicted_count"])?, read_back);
+    // It has the process's size at the end of the command, where a page-out's row has it
+    // before and after the page-out.
+    if cfg!(target_os = "linux") {
+        assert!(count(&rows[0]["resident_bytes_before"])? > 0, "{rows:?}");
+    }
+    assert!(rows[0]["resident_bytes_after"].is_null(), "{rows:?}");
     assert_eq!(backed_count(buck).await?, 0);
     assert_eq!(paged_out_count(buck).await?, paged_out);
     let result = build(buck).await?;
@@ -639,6 +647,19 @@ async fn test_evict_drops_values_rows_already_hold(buck: &Buck) -> anyhow::Resul
     let rows = page_out_summaries(buck).await?;
     assert_eq!(rows.len(), 1, "{rows:?}");
     assert_eq!(count(&rows[0]["command_page_in_count"])?, read_back);
+    // The row names the tenant generation as the command's own telemetry does.
+    let command_metadata = &result.invocation_record()?["metadata"]["strings"];
+    for id in ["tenant_instance_id", "tenant_id"] {
+        assert!(command_metadata[id].is_string(), "{command_metadata:?}");
+        assert_eq!(rows[0]["metadata"][id], command_metadata[id], "{rows:?}");
+    }
+    // Evicting the values again adds to the daemon's eviction total, but not to its
+    // first-time evictions.
+    buck.debug(&["hydration", "evict"]).await?;
+    let rows = page_out_summaries(buck).await?;
+    assert_eq!(rows.len(), 1, "{rows:?}");
+    assert_eq!(count(&rows[0]["daemon_evicted_count"])?, 2 * read_back);
+    assert_eq!(count(&rows[0]["daemon_first_evicted_count"])?, read_back);
     Ok(())
 }
 
@@ -774,6 +795,69 @@ async fn test_page_out_frozen_value_into_already_paged_out_heap(buck: &Buck) -> 
 
     // The second page-out must leave module_const_b hydratable.
     buck.build(&["//:module_const_b"]).await?;
+    Ok(())
+}
+
+/// What `audit providers` printed for one provider of a target.
+fn printed_provider<'a>(audit: &'a str, provider: &str) -> anyhow::Result<&'a str> {
+    let start = 1 + audit
+        .find(&format!("\n    {provider}(\n"))
+        .with_context(|| format!("No `{provider}` in:\n{audit}"))?;
+    let len = audit[start..]
+        .find("\n    )")
+        .with_context(|| format!("`{provider}` is not closed in:\n{audit}"))?;
+    Ok(&audit[start..start + len])
+}
+
+#[buck_test(data_dir = "paging", write_invocation_record = true)]
+async fn test_builtin_providers_with_none_fields_are_read_back_from_a_page(
+    buck: &Buck,
+) -> anyhow::Result<()> {
+    hydration_settings(buck, &[("page_out_on_idle", Bool(false))])?;
+    // No build reads these providers again after a page-out: the execution
+    // platform's are read once, when it is resolved, and nothing depends on
+    // `none_fields`. An audit does.
+    let audit = [
+        "providers",
+        "//platforms:platforms",
+        "//builtin_providers:none_fields",
+    ];
+    let computed = buck.audit(&audit).await?;
+    for (provider, field) in [
+        ("ExecutionPlatformRegistrationInfo", "fallback"),
+        (
+            "ExecutionPlatformRegistrationInfo",
+            "exec_marker_constraint",
+        ),
+        ("ConstraintSettingInfo", "default"),
+        ("ExternalRunnerTestInfo", "worker"),
+        ("InternalRunnerTestInfo", "worker"),
+        ("LocalResourceInfo", "setup_timeout_seconds"),
+        ("TransitionInfo", "attrs"),
+        ("WorkerInfo", "concurrency"),
+        ("WorkerRunInfo", "worker"),
+    ] {
+        assert!(
+            printed_provider(&computed.stdout, provider)?.contains(&format!("{field}=None")),
+            "`{provider}` should hold `None` in `{field}`:\n{}",
+            computed.stdout
+        );
+    }
+
+    buck.debug(&["hydration", "page-out"]).await?;
+    assert_eq!(
+        hydration_counts_for_key_type(buck, "AnalysisKey").await?.0,
+        0,
+        "all AnalysisKey values should have been evicted"
+    );
+
+    let paged_in = buck.audit(&audit).await?;
+    assert_eq!(paged_in.stdout, computed.stdout);
+    assert_eq!(paged_in.invocation_record()?["analysis_count"], 0);
+    assert!(
+        paged_in_count_for_key_type(&paged_in, "AnalysisKey")? >= 2,
+        "the analysis of both targets should come from its page"
+    );
     Ok(())
 }
 
@@ -945,6 +1029,59 @@ async fn test_page_out_on_idle(buck: &Buck) -> anyhow::Result<()> {
     Ok(())
 }
 
+// A page-out of this fixture is over before a command can arrive to cancel it, so the
+// daemon's first idle page-out waits at one of its cancellation checks until a command
+// cancels it. The check is past the ones made while values are handed to the workers, so
+// the page-out has written rows by then. Rows are committed 8 at a time, so that when the
+// page-out is cancelled some of what it wrote is committed and some is queued, and dropped.
+#[buck_test(
+    data_dir = "paging",
+    write_invocation_record = true,
+    env = [
+        ("BUCK2_TEST_HOLD_IDLE_PAGE_OUT_AT_CHECK", "64"),
+        ("BUCK2_PAGABLE_WRITE_BUFFER_ROWS", "8"),
+    ],
+)]
+async fn test_cancelled_idle_page_out_is_finished_by_the_next(buck: &Buck) -> anyhow::Result<()> {
+    hydration_settings(buck, &[])?;
+    let mut targets = vec!["providers".to_owned(), "-p".to_owned(), "MyInfo".to_owned()];
+    targets.extend((0..16).map(|i| format!("//lru:node_{i}")));
+    let targets: Vec<_> = targets.iter().map(String::as_str).collect();
+    let original = buck.audit(&targets).await?;
+    assert_eq!(page_out_started(&original)?, PAGE_OUT_STARTED_STARTED);
+
+    // This command cancels the page-out, and reads what the page-out had paged out.
+    let during = buck.audit(&targets).await?;
+    assert_eq!(during.stdout, original.stdout);
+    assert_eq!(during.invocation_record()?["analysis_count"], 0);
+    // A page-out that had finished would have left this command nothing to page out. It
+    // was cancelled, so the command starts another, unless the first is still stopping.
+    let started = page_out_started(&during)?;
+    assert!(
+        started == PAGE_OUT_STARTED_STARTED || started == PAGE_OUT_STARTED_ALREADY_RUNNING,
+        "the first page-out was not cancelled part of the way through: {started}"
+    );
+    wait_for_page_out_idle(buck).await?;
+    if started == PAGE_OUT_STARTED_ALREADY_RUNNING {
+        let after = buck.audit(&targets).await?;
+        assert_eq!(page_out_started(&after)?, PAGE_OUT_STARTED_STARTED);
+        wait_for_page_out_idle(buck).await?;
+    }
+    assert_eq!(
+        candidate_count(buck).await?,
+        0,
+        "the page-out after the cancelled one pages out what that one left"
+    );
+
+    // What the two page-outs wrote between them reads back, and nothing is computed again.
+    let restored = buck.audit(&targets).await?;
+    assert_eq!(restored.stdout, original.stdout);
+    assert!(paged_in_count_for_key_type(&restored, "AnalysisKey")? > 0);
+    assert_eq!(restored.invocation_record()?["analysis_count"], 0);
+    wait_for_page_out_idle(buck).await?;
+    Ok(())
+}
+
 // The injected failure is reported with `soft_error_or_panic!`, which panics the
 // daemon under the harness's default `BUCK2_HARD_ERROR=true`; the test is about
 // what the daemon does after the failure, so soft errors are allowed.
@@ -985,6 +1122,69 @@ async fn test_idle_page_out_disabled_after_error(buck: &Buck) -> anyhow::Result<
         PAGE_OUT_STARTED_DISABLED_AFTER_ERROR,
         "a prior idle page-out failure must disable idle page-out for future commands"
     );
+    Ok(())
+}
+
+/// Whether a daemon that does not page on a remote volume pages, by the idle page-out the cold
+/// build schedules or does not.
+async fn page_out_started_not_paging_on_a_remote_volume(buck: &Buck) -> anyhow::Result<Value> {
+    hydration_settings(buck, &[("page_on_remote_volume", Bool(false))])?;
+    write_src(buck, "content-0\n")?;
+    let result = build(buck).await?;
+    assert_eq!(output(&result)?, "content-0\n");
+    page_out_started(&result)
+}
+
+#[buck_test(
+    data_dir = "paging",
+    write_invocation_record = true,
+    env = [("BUCK2_TEST_FOG_TEMPLATE", "dev7_xlarge_bm")],
+)]
+async fn test_pages_on_a_local_volume(buck: &Buck) -> anyhow::Result<()> {
+    assert_eq!(
+        page_out_started_not_paging_on_a_remote_volume(buck).await?,
+        PAGE_OUT_STARTED_STARTED
+    );
+    Ok(())
+}
+
+#[buck_test(
+    data_dir = "paging",
+    write_invocation_record = true,
+    env = [("BUCK2_TEST_FOG_TEMPLATE", "dev7_medium_rv_largedisk")],
+)]
+async fn test_does_not_page_on_a_remote_volume(buck: &Buck) -> anyhow::Result<()> {
+    assert_eq!(
+        page_out_started_not_paging_on_a_remote_volume(buck).await?,
+        PAGE_OUT_STARTED_DISABLED
+    );
+    Ok(())
+}
+
+#[buck_test(
+    data_dir = "paging",
+    write_invocation_record = true,
+    env = [("BUCK2_TEST_FOG_TEMPLATE", "")],
+)]
+async fn test_pages_without_a_fog_template(buck: &Buck) -> anyhow::Result<()> {
+    assert_eq!(
+        page_out_started_not_paging_on_a_remote_volume(buck).await?,
+        PAGE_OUT_STARTED_STARTED
+    );
+    Ok(())
+}
+
+#[buck_test(
+    data_dir = "paging",
+    write_invocation_record = true,
+    env = [("BUCK2_TEST_FOG_TEMPLATE", "dev7_medium_rv_largedisk")],
+)]
+async fn test_pages_on_a_remote_volume_when_set_to(buck: &Buck) -> anyhow::Result<()> {
+    // The fixture turns `page_on_remote_volume` on.
+    hydration_settings(buck, &[])?;
+    write_src(buck, "content-0\n")?;
+    let result = build(buck).await?;
+    assert_eq!(page_out_started(&result)?, PAGE_OUT_STARTED_STARTED);
     Ok(())
 }
 

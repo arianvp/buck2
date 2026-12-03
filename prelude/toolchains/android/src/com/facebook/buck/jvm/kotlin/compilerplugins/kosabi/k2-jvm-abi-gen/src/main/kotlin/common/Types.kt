@@ -16,7 +16,6 @@
 
 package com.facebook
 
-import com.facebook.kotlin.compilercompat.compatValueParameters
 import org.jetbrains.kotlin.GeneratedDeclarationKey
 import org.jetbrains.kotlin.descriptors.ClassKind
 import org.jetbrains.kotlin.descriptors.DescriptorVisibilities
@@ -86,19 +85,12 @@ internal fun collectMustKeepPrivateClassNames(moduleFragment: IrModuleFragment):
   }
   // JVM-public nests of a private class stay referenceable (Kotlin cannot name them,
   // but same-package Java can, loudly at compile time): keep the outer as a shell, as
-  // jvm-abi-gen does. Only top-level outers need listing; nested owners survive
-  // structurally, and nest members follow the normal visibility rules.
+  // jvm-abi-gen does. A nest is JVM-public at any depth, also under a private nested
+  // class. Only top-level outers need listing; nested owners survive structurally, and
+  // nest members follow the normal visibility rules.
   moduleFragment.files.forEach { file ->
     file.declarations.filterIsInstance<IrClass>().forEach { outer ->
-      if (!outer.isDroppedVisibility()) return@forEach
-      val hasPublicNest =
-          outer.declarations.filterIsInstance<IrClass>().any { nest ->
-            val visibility = (nest as? IrDeclarationWithVisibility)?.visibility
-            visibility != DescriptorVisibilities.PRIVATE &&
-                visibility != DescriptorVisibilities.PRIVATE_TO_THIS &&
-                visibility != DescriptorVisibilities.LOCAL
-          }
-      if (hasPublicNest) keep.addWithOuters(outer)
+      if (outer.isDroppedVisibility() && outer.hasJvmPublicNest()) keep.addWithOuters(outer)
     }
   }
   // A kept private class keeps its own annotations and, when sealed, its subclasses;
@@ -137,12 +129,18 @@ private fun keepSealedSubclasses(classes: List<IrClass>, keep: MutableSet<String
 }
 
 // The stripper keeps a private class as a shell: only its annotations, supertypes,
-// constructors, nested classes and constants survive.
+// constructors, nested classes and constants survive. A kept interface also keeps its
+// non-private members.
 private fun scanKeptPrivateClass(klass: IrClass, keep: MutableSet<String>) {
   scanAnnotations(klass, keep)
   scanSignatures(klass, keep)
   klass.declarations
-      .filter { it is IrClass || it is IrConstructor || (it as? IrProperty)?.isConst == true }
+      .filter {
+        klass.kind == ClassKind.INTERFACE ||
+            it is IrClass ||
+            it is IrConstructor ||
+            (it as? IrProperty)?.isConst == true
+      }
       .forEach { scanKeptDeclaration(it, keep, ownerKept = true) }
 }
 
@@ -202,13 +200,10 @@ private fun scanSignatures(declaration: IrDeclaration, keep: MutableSet<String>)
   // type must not confer keep: the field dies with the class that names it.
   if (declaration.isDelegateBackingField()) return
   // Supertypes and signatures name classes consumers must resolve (suppressed
-  // EXPOSED_* or otherwise): keep them as stubs. Supertypes keep class-kind
-  // only: a private interface named only as a supertype stays on the
-  // strip-and-materialize path (its members materialize into implementers,
-  // including enum entries), while a kept private class must stay a
-  // resolvable supertype.
+  // EXPOSED_* or otherwise): keep them as stubs. A private interface a kept class
+  // implements stays a supertype, with its members, as in the class ABI (KT-20088).
   if (declaration is IrClass) {
-    declaration.superTypes.forEach { collectClassesFromType(it, keep, classesOnly = true) }
+    declaration.superTypes.forEach { collectClassesFromType(it, keep) }
   }
   if (declaration is IrSimpleFunction) {
     collectClassesFromType(declaration.returnType, keep)
@@ -228,16 +223,11 @@ private fun scanSignatures(declaration: IrDeclaration, keep: MutableSet<String>)
   }
 }
 
-private fun collectClassesFromType(
-    type: IrType,
-    keep: MutableSet<String>,
-    classesOnly: Boolean = false,
-) {
+private fun collectClassesFromType(type: IrType, keep: MutableSet<String>) {
   val referenced = type.classOrNull?.owner as? IrClass
-  if (referenced != null && (!classesOnly || referenced.kind == ClassKind.CLASS)) {
+  if (referenced != null) {
     keep.addWithOuters(referenced)
   }
-  // Type arguments are references, not supertypes: they keep every class kind.
   for (argument in (type as? IrSimpleType)?.arguments.orEmpty()) {
     (argument as? IrTypeProjection)?.type?.let { collectClassesFromType(it, keep) }
   }
@@ -265,6 +255,11 @@ private fun scanAnnotations(
     )
   }
 }
+
+private fun IrClass.hasJvmPublicNest(): Boolean =
+    declarations.filterIsInstance<IrClass>().any { nest ->
+      !nest.isDroppedVisibility() || nest.hasJvmPublicNest()
+    }
 
 private fun IrClass.isDroppedVisibility(): Boolean {
   val visibility = (this as? IrDeclarationWithVisibility)?.visibility

@@ -38,7 +38,8 @@ fn min_max_iter<'v>(
         Some(x) => x,
         None => {
             return Err(anyhow::anyhow!(
-                "Argument is an empty iterable, max() expect a non empty iterable"
+                "Argument is an empty iterable, {}() expect a non empty iterable",
+                if min { "min" } else { "max" }
             )
             .into());
         }
@@ -142,5 +143,22 @@ pub(crate) fn register_min_max(globals: &mut GlobalsBuilder) {
         eval: &mut Evaluator<'v, '_, '_>,
     ) -> starlark::Result<Value<'v>> {
         min_max(args, key, eval, true)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use crate::assert;
+
+    #[test]
+    fn test_the_error_for_an_empty_iterable_names_the_function() {
+        assert::fail(
+            "max([])",
+            "Argument is an empty iterable, max() expect a non empty iterable",
+        );
+        assert::fail(
+            "min([])",
+            "Argument is an empty iterable, min() expect a non empty iterable",
+        );
     }
 }

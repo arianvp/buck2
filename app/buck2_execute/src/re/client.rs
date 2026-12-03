@@ -19,6 +19,8 @@ use std::time::Instant;
 use allocative::Allocative;
 use anyhow::Context;
 use buck2_common::cas_digest::CasDigestConfig;
+#[cfg(not(fbcode_build))]
+use buck2_common::cas_digest::DigestAlgorithm;
 use buck2_common::file_ops::metadata::TrackedFileDigest;
 use buck2_core::buck2_env;
 use buck2_core::execution_types::executor_config::MetaInternalExtraParams;
@@ -60,6 +62,10 @@ use remote_execution::ActionResultResponse;
 use remote_execution::BuckInfo;
 #[cfg(fbcode_build)]
 use remote_execution::ClientBuilderCommonMethods;
+#[cfg(not(fbcode_build))]
+use remote_execution::DigestFunction;
+#[cfg(not(fbcode_build))]
+use remote_execution::DigestFunctions;
 use remote_execution::DownloadRequest;
 use remote_execution::ExecuteRequest;
 use remote_execution::ExecuteWithProgressResponse;
@@ -296,6 +302,17 @@ impl RemoteExecutionClient {
             return Err(buck2_error!(
                 buck2_error::ErrorTag::Input,
                 "Injected RE Connection error"
+            ));
+        }
+
+        // Not an RE error: `new_retry` sleeps and tries again after those, and no attempt can
+        // succeed.
+        let missing = re_config.static_metadata.missing_addresses();
+        if !missing.is_empty() {
+            return Err(buck2_error!(
+                buck2_error::ErrorTag::Input,
+                "Remote execution is not configured: `[buck2_re_client]` has no `{}`",
+                missing.join("`, `")
             ));
         }
 
@@ -1223,13 +1240,27 @@ impl RemoteExecutionClientImpl {
             };
 
             #[cfg(not(fbcode_build))]
-            let client = {
-                with_error_handler(
-                    op_name,
-                    "<none>",
-                    REClientBuilder::build_and_connect(&static_metadata.0).await,
-                )?
-            };
+            let client =
+                {
+                    let digest_functions = re_config.digest_algorithms.iter().filter_map(
+                        |algorithm| match algorithm {
+                            DigestAlgorithm::Sha1 => Some(DigestFunction::Sha1),
+                            DigestAlgorithm::Sha256 => Some(DigestFunction::Sha256),
+                            DigestAlgorithm::Blake3 => Some(DigestFunction::Blake3),
+                            // Not functions of the Remote Execution API.
+                            DigestAlgorithm::Blake3Keyed | DigestAlgorithm::Blake3KeyedTest => None,
+                        },
+                    );
+                    with_error_handler(
+                        op_name,
+                        "<none>",
+                        REClientBuilder::build_and_connect(
+                            &static_metadata.0,
+                            DigestFunctions::new(digest_functions),
+                        )
+                        .await,
+                    )?
+                };
 
             let respect_file_symlinks = {
                 #[cfg(fbcode_build)]
@@ -2339,6 +2370,51 @@ mod tests {
             ends[0].free_slots_hint, 2,
             "both slots were free before waiting"
         );
+    }
+
+    #[cfg(not(fbcode_build))]
+    #[tokio::test]
+    async fn test_a_missing_address_is_not_an_re_error() -> buck2_error::Result<()> {
+        use buck2_common::fbinit::get_or_init_fbcode_globals;
+        use buck2_core::fs::project::ProjectRootTemp;
+        use buck2_re_configuration::Buck2OssReConfiguration;
+        use buck2_re_configuration::RemoteExecutionStaticMetadata;
+
+        let temp = ProjectRootTemp::new()?;
+        let address = || Some("grpc://127.0.0.1:1".to_owned());
+        for (engine_address, cas_address, missing) in [
+            (
+                None,
+                None,
+                "`engine_address`, `cas_address`, `action_cache_address`",
+            ),
+            (address(), address(), "has no `action_cache_address`"),
+        ] {
+            let config = RemoteExecutionConfig {
+                fb: get_or_init_fbcode_globals(),
+                skip_remote_cache: false,
+                connection_retries: 10,
+                static_metadata: Arc::new(RemoteExecutionStaticMetadata(Buck2OssReConfiguration {
+                    engine_address,
+                    cas_address,
+                    ..Default::default()
+                })),
+                logs_dir_path: None,
+                materialization_path_hint: temp.path().root().to_buf(),
+                is_paranoid_mode: false,
+                digest_algorithms: vec![DigestAlgorithm::Sha1],
+            };
+            let error = RemoteExecutionClient::new(&config)
+                .await
+                .err()
+                .expect("there is nothing to connect to");
+            assert!(
+                error.find_typed_context::<RemoteExecutionError>().is_none(),
+                "{error:#}"
+            );
+            assert!(format!("{error:#}").contains(missing), "{error:#}");
+        }
+        Ok(())
     }
 
     #[test]

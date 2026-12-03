@@ -88,8 +88,9 @@ def build_junit_test(
     labels = ctx.attrs.labels or []
 
     packaging_deps = get_all_java_packaging_deps_tset(ctx, java_packaging_infos = [tests_java_packaging_info])
-    if "flatten_test_classpath" in labels:
-        classpath = _flat_classpath(ctx, packaging_deps, [java_test_toolchain.test_runner_library_jar], extra_classpath_entries)
+    flat_jar_paths = None
+    if _flatten_test_classpath(ctx, labels):
+        classpath, flat_jar_paths = _flat_classpath(ctx, packaging_deps, [java_test_toolchain.test_runner_library_jar], extra_classpath_entries)
     else:
         classpath = (
             [
@@ -187,6 +188,7 @@ def build_junit_test(
             java_toolchain = java_toolchain,
             relative_to = ctx.label.cell_root if run_from_cell_root else None,
             deps = [tests_class_to_source_info],
+            jar_paths = flat_jar_paths,
         )
         if run_from_cell_root:
             transitive_class_to_src_map = cmd_args(transitive_class_to_src_map, relative_to = ctx.label.cell_root)
@@ -218,12 +220,33 @@ def build_junit_test(
     )
     return test_info
 
+_FLATTEN_PERCENT_LABEL = "flatten_test_classpath_target_percent="
+
+def _flatten_test_classpath(ctx: AnalysisContext, labels: list[str]) -> bool:
+    if "flatten_test_classpath" not in labels or "keep_test_classpath_layout" in labels:
+        return False
+    for label in labels:
+        if label.startswith(_FLATTEN_PERCENT_LABEL):
+            return _in_flat_classpath_arm(str(ctx.label.raw_target()), int(label[len(_FLATTEN_PERCENT_LABEL) :]))
+    return True
+
+def _in_flat_classpath_arm(qualified_name: str, percent: int) -> bool:
+    """
+    Whether the test `qualified_name` (`cell//path:name`) gets the flat classpath when only `percent` percent of
+    targets do. The split is stable across builds and hosts, so each target keeps one action digest and its test
+    result cache. Same bucket as `in_aot_cache_arm`: Starlark's `hash` of a string is Java's `String.hashCode` and
+    `%` is floored, so offline the arm is `Math.floorMod(name.hashCode(), 100) < percent`.
+    """
+    return hash(qualified_name) % 100 < percent
+
 def _flat_classpath(
     ctx: AnalysisContext, packaging_deps: TransitiveSet | None, leading_entries: list[Artifact], extra_classpath_entries: list[Artifact]
-) -> list[Artifact]:
+) -> (list[Artifact], Artifact):
     # Remote execution lays out an action's inputs one directory at a time, and each jar
     # brings several directories of its own. One directory of copies keeps the same jars,
-    # in the same order, behind a single directory.
+    # in the same order, behind a single directory. The original jars are not inputs of the
+    # test, so the second value maps each original jar path to its copy, one tab-separated
+    # pair per line.
     jars = list(leading_entries)
     if packaging_deps:
         jars.extend([dep.jar for dep in packaging_deps.traverse(ordering = "bfs") if dep.jar])
@@ -232,7 +255,12 @@ def _flat_classpath(
     entries = {"{}_{}".format(i, jar.basename): jar for i, jar in enumerate(jars)}
 
     flat = ctx.actions.copied_dir("flat_classpath", entries, has_content_based_path = False)
-    return [flat.project(name) for name in entries]
+    jar_paths = ctx.actions.write(
+        "flat_classpath_jar_paths.txt",
+        [cmd_args(jar, flat.project(name), delimiter = "\t") for name, jar in entries.items()],
+        has_content_based_path = False,
+    )
+    return [flat.project(name) for name in entries], jar_paths
 
 def _get_native_libs_env(ctx: AnalysisContext) -> dict:
     if not ctx.attrs.use_cxx_libraries:

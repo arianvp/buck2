@@ -39,11 +39,11 @@ use dupe::Dupe;
 use either::Either;
 use sha1::Digest;
 use sha1::Sha1;
-use starlark::environment::MethodsBuilder;
+use starlark::environment::MemberTable;
 use starlark::eval::Evaluator;
-use starlark::starlark_module;
+use starlark::starlark_methods;
 use starlark::values::AllocValue;
-use starlark::values::UnpackValue;
+use starlark::values::TypeOf;
 use starlark::values::ValueOf;
 use starlark::values::ValueTyped;
 use starlark::values::list::AllocList;
@@ -76,12 +76,6 @@ enum WriteActionError {
         "`with_inputs = True` cannot be combined with `dep_files_fingerprint_using_canonical_paths = True`: the fingerprint already forwards inputs with their original tags. Omit `with_inputs` and pass the fingerprint to `run(dep_file_fingerprints = [...])`."
     )]
     DepFileFingerprintWithInputs,
-}
-
-#[derive(UnpackValue)]
-enum WriteContentArg<'v> {
-    CommandLineArg(CommandLineArg<'v>),
-    StarlarkCommandLineValueUnpack(StarlarkCommandLineValueUnpack<'v>),
 }
 
 type WriteOutput<'v> = Either<
@@ -149,8 +143,8 @@ impl<'v> CommandLineArtifactVisitor<'v> for CommandLineInputVisitor {
     }
 }
 
-#[starlark_module]
-pub(crate) fn analysis_actions_methods_write(methods: &mut MethodsBuilder) {
+#[starlark_methods]
+pub(crate) static WRITE_METHODS: MemberTable<AnalysisActions> = {
     /// Returns an `artifact` whose contents are `content` written as a JSON value.
     ///
     /// * `output`: can be a string, or an existing artifact created with `declare_output`
@@ -175,10 +169,11 @@ pub(crate) fn analysis_actions_methods_write(methods: &mut MethodsBuilder) {
     /// * `exec_group` (optional): the execution group whose platform the written paths are for,
     ///   such as the path separator. Pass the group of the actions that read the output. Defaults
     ///   to the default execution group.
+    #[starlark(method)]
     fn write_json<'v>(
         this: &AnalysisActions<'v>,
         #[starlark(require = pos)] output: OutputArtifactArg<'v>,
-        #[starlark(require = pos)] content: ValueOf<'v, JsonUnpack<'v>>,
+        #[starlark(require = pos)] content: ValueOf<'v, TypeOf<'v, JsonUnpack<'v>>>,
         #[starlark(require = named, default = false)] with_inputs: bool,
         #[starlark(require = named, default = false)]
         dep_files_fingerprint_using_canonical_paths: bool,
@@ -271,6 +266,7 @@ pub(crate) fn analysis_actions_methods_write(methods: &mut MethodsBuilder) {
     /// * `exec_group` (optional): the execution group whose platform the written paths are for,
     ///   such as the path separator. Pass the group of the actions that read the output. Defaults
     ///   to the default execution group.
+    #[starlark(method)]
     fn _write_hmap<'v>(
         this: &AnalysisActions<'v>,
         #[starlark(require = pos)] output: OutputArtifactArg<'v>,
@@ -331,10 +327,11 @@ pub(crate) fn analysis_actions_methods_write(methods: &mut MethodsBuilder) {
     /// The content is often a string, but can be any `CmdArgsLike` value. This is occasionally useful
     /// for generating scripts to run as a part of another action. `cmd_args` in the content are
     /// newline separated unless another delimiter is explicitly specified.
+    #[starlark(method)]
     fn write<'v>(
         this: &AnalysisActions<'v>,
         #[starlark(require = pos)] output: OutputArtifactArg<'v>,
-        #[starlark(require = pos)] content: WriteContentArg<'v>,
+        #[starlark(require = pos)] content: StarlarkCommandLineValueUnpack<'v>,
         #[starlark(require = named, default = false)] is_executable: bool,
         #[starlark(require = named, default = false)] allow_args: bool,
         // If set, add artifacts in content as associated artifacts of the output. This will only work for bound artifacts.
@@ -418,13 +415,13 @@ pub(crate) fn analysis_actions_methods_write(methods: &mut MethodsBuilder) {
         )?;
 
         let (content_cli, written_macro_count, mut associated_artifacts) = match content {
-            WriteContentArg::CommandLineArg(content) => {
+            StarlarkCommandLineValueUnpack::CommandLineArg(content) => {
                 let content_arg = content.get();
                 let count = count_write_to_file_macros(allow_args, content_arg)?;
                 let associated_artifacts = get_cli_inputs(with_inputs, content_arg)?;
                 (content, count, associated_artifacts)
             }
-            WriteContentArg::StarlarkCommandLineValueUnpack(content) => {
+            content @ StarlarkCommandLineValueUnpack::List(_) => {
                 let cli = StarlarkCmdArgs::try_from_value_typed(content)?;
                 let count = count_write_to_file_macros(allow_args, &cli)?;
                 let associated_artifacts = get_cli_inputs(with_inputs, &cli)?;
@@ -557,7 +554,7 @@ pub(crate) fn analysis_actions_methods_write(methods: &mut MethodsBuilder) {
             Ok(Either::Left(value))
         }
     }
-}
+};
 
 /// Names a write action in registration errors: its identifier is the path of its output.
 fn write_action_name<'v>(

@@ -13,12 +13,15 @@
 //! Everything a panel shows comes from the SAME `analyses`/`dag`
 //! functions `--json` exports — the surfaces cannot disagree.
 
+pub mod cache_ui;
 pub mod canvas;
 pub mod cascade;
 pub mod command_ui;
 pub mod detail_ui;
 pub mod execution_ui;
+pub mod help_menu;
 mod load_pipeline;
+pub mod markdown;
 pub mod open;
 pub mod panels;
 pub mod reported_path;
@@ -793,6 +796,11 @@ pub struct Ready {
     /// pan/zoom of the critical-path strip, driven by the same gestures
     /// as the stage bar
     pub cp_view: stagebar::BarState,
+    /// pan/zoom of the composition bar under the critical path
+    pub cp_shares_view: stagebar::BarState,
+    /// What each critical-path step recorded besides its stage counters, read from its record
+    /// along with them
+    pub cp_evidence: HashMap<usize, detail::StepEvidence>,
     pub panels: Panels,
     pub longest: Vec<usize>,
     /// What each of `longest` moved, read from its record when the list is built
@@ -823,8 +831,11 @@ pub struct Ready {
     /// The Open menu's own state. It only ever records what was asked
     /// for; the app is what replaces the trace.
     pub open: open::OpenState,
+    /// What converting this command's event log warned about, shown until dismissed.
     pub open_warnings: Vec<String>,
-    pub open_status_lines: Vec<String>,
+    /// The hold on this command in the local cache for as long as it is on screen. Never read:
+    /// dropping it is what lets the command go.
+    pub viewing: Option<ingest::store::Viewing>,
     pub toast: Option<(String, Instant)>,
     pub an: Option<Box<Analysis>>,
     pub an_running: Option<Worker<anyhow::Result<Box<Analysis>>>>,
@@ -895,12 +906,14 @@ impl Ready {
         graph_path: Option<String>,
     ) -> Self {
         let notices = std::mem::take(&mut loaded.notices);
-        let status_lines = std::mem::take(&mut loaded.status_lines);
+        let viewing = loaded.viewing.take();
+        let toast = loaded.toast.take();
         let (tr, pending, max_input_bytes) = loaded.into_parts();
         let mut ready =
             Self::new_with_pending_graph(tr, run_id, graph_path, pending, max_input_bytes);
         ready.open_warnings = notices;
-        ready.open_status_lines = status_lines;
+        ready.viewing = viewing;
+        ready.toast = toast.map(|said| (said, Instant::now()));
         ready
     }
 
@@ -1037,6 +1050,8 @@ impl Ready {
             cp_step: 0,
             cp_selected: None,
             cp_view: stagebar::BarState::default(),
+            cp_shares_view: stagebar::BarState::default(),
+            cp_evidence: HashMap::new(),
             panels: Panels::default(),
             longest: Vec::new(),
             longest_data: HashMap::new(),
@@ -1052,10 +1067,10 @@ impl Ready {
             gstate,
             graph_explicit,
             graph_warning: None,
-            native_popups: config::get().behavior.native_popups.unwrap_or(true),
+            native_popups: config::native_popups(),
             open: open::OpenState::default(),
             open_warnings: Vec::new(),
-            open_status_lines: Vec::new(),
+            viewing: None,
             toast: None,
             an: None,
             an_running: None,
@@ -1080,9 +1095,9 @@ impl Ready {
         }
     }
 
-    /// What the menu bar's "Close popups" does. Popup open-state that
-    /// lives outside `Panels` has to be cleared here as well, or the
-    /// button leaves those windows on screen while claiming otherwise.
+    /// What ⇧Esc does. Popup open-state that lives outside `Panels` has
+    /// to be cleared here as well, or the key leaves those windows on
+    /// screen while claiming otherwise.
     pub fn close_all_popups(&mut self) {
         self.cascade.cancel();
         self.panels = Panels::default();
@@ -1093,6 +1108,8 @@ impl Ready {
         self.anc_window = false;
         self.cp_ctx = None;
         self.find_open = false;
+        self.open.close_chooser();
+        self.open.cache = None;
     }
 
     /// Open the action-detail popup on act `idx`: re-read its record
@@ -1769,8 +1786,14 @@ pub enum State {
         /// the build that was on screen when this load started, held so a
         /// failure can put it back
         prev: Option<Box<Ready>>,
+        /// The load is `--last` into a window with no command on screen. That is a guess at the
+        /// command the person wants, so one that ran no actions gives way to the list of recent
+        /// commands instead of being opened on.
+        guess: bool,
     },
-    Failed(String),
+    /// No command on screen: retrace was started with no input, or the first load left nothing
+    /// to show, with why.
+    Empty(Option<open::Notice>),
     Ready(Box<Ready>),
 }
 
@@ -1785,34 +1808,41 @@ pub struct App {
     pub opts: parse::LoadOpts,
     pub ingest_out: Option<std::path::PathBuf>,
     pub ingest_phases: bool,
-    recovery_input: String,
+    empty: open::Chooser,
 }
 
 impl App {
+    /// The app as it starts: loading `source`, or showing the empty window when there is none.
     fn initial(
-        source: open::Request,
+        source: Option<open::Request>,
         run_sel: Option<String>,
         opts: &parse::LoadOpts,
         graph_path: Option<String>,
         ingest_out: Option<std::path::PathBuf>,
         ingest_phases: bool,
     ) -> Self {
-        let request = LoadRequest {
-            source,
-            run_sel: run_sel.clone(),
-            opts: opts.clone(),
-            out: ingest_out.clone().unwrap_or_else(ingest::default_out_dir),
-            phases: ingest_phases,
-            graph: graph_path.clone(),
+        let state = match source {
+            Some(source) => {
+                let request = LoadRequest {
+                    source,
+                    run_sel: run_sel.clone(),
+                    opts: opts.clone(),
+                    out: ingest_out.clone().unwrap_or_else(ingest::default_out_dir),
+                    phases: ingest_phases,
+                    graph: graph_path.clone(),
+                };
+                spawn_load(request, None, load)
+            }
+            None => State::Empty(None),
         };
         Self {
-            state: spawn_load(request, None, load),
+            state,
             run_sel,
             graph_path,
             opts: opts.clone(),
             ingest_out,
             ingest_phases,
-            recovery_input: String::new(),
+            empty: open::Chooser::default(),
         }
     }
 
@@ -1849,7 +1879,7 @@ impl App {
     /// state worth painting. Only [`App::begin`] calls this, and it puts
     /// a state back on the same expression.
     fn take_ready(&mut self) -> Option<Box<Ready>> {
-        match std::mem::replace(&mut self.state, State::Failed(String::new())) {
+        match std::mem::replace(&mut self.state, State::Empty(None)) {
             State::Ready(mut r) => {
                 r.cascade.cancel();
                 Some(r)
@@ -1863,16 +1893,31 @@ impl App {
 
     /// Accept a completed request atomically with its selectors. A rejected
     /// parse or run must not change how the restored command is reloaded.
+    ///
+    /// `guess` is [`State::Loading`]'s: a guessed command that ran no actions is not opened.
     fn finish_load(
         &mut self,
         loaded: anyhow::Result<LoadedTrace>,
         run_sel: Option<String>,
         graph_path: Option<String>,
         prev: Option<Box<Ready>>,
+        guess: bool,
     ) -> State {
         match loaded.and_then(|tr| Ready::from_loaded(tr, run_sel.as_deref(), graph_path.clone())) {
-            Ok(ready) => {
-                self.recovery_input.clear();
+            Ok(ready) if guess && ready.command_view.actions.is_none() => {
+                // a guessed command comes from one log, so its trace holds that one command
+                let command_id = match ready.tr.runs.as_slice() {
+                    [run] if !run.run.is_empty() => Some(run.run.clone()),
+                    _ => None,
+                };
+                State::Empty(Some(open::Notice::NothingToShow { command_id }))
+            }
+            Ok(mut ready) => {
+                // a file dialog still up on the screen this command replaces is not lost with it
+                let start_screen = std::mem::take(&mut self.empty);
+                ready
+                    .open
+                    .inherit_dialog(start_screen, prev.map(|prev| prev.open));
                 self.run_sel = run_sel;
                 self.graph_path = graph_path;
                 State::Ready(Box::new(ready))
@@ -1885,14 +1930,14 @@ impl App {
 /// What a failed load leaves behind. A build that was already on screen
 /// stays on screen and the error goes to a window over it, because the
 /// person who asked for a second build did not ask to lose the first.
-/// `State::Failed` is for a window that never had anything in it.
+/// `State::Empty` is for a window that never had anything in it.
 fn restore(prev: Option<Box<Ready>>, err: String) -> State {
     match prev {
         Some(mut r) => {
             r.open.err = Some(err);
             State::Ready(r)
         }
-        None => State::Failed(err),
+        None => State::Empty(Some(open::Notice::Failed(err))),
     }
 }
 
@@ -1918,6 +1963,11 @@ fn spawn_load(
     let label = request.source.label();
     let run_sel = request.run_sel.clone();
     let graph_path = request.graph.clone();
+    let guess = prev.is_none()
+        && matches!(
+            request.source,
+            open::Request::Ingest(ingest::Source::Last, _)
+        );
     let converting = Arc::new(AtomicBool::new(matches!(
         request.source,
         open::Request::Ingest(..)
@@ -1940,6 +1990,7 @@ fn spawn_load(
             run_sel,
             graph_path,
             prev,
+            guess,
         },
         Err(e) => restore(prev, format!("cannot start load worker: {e}")),
     }
@@ -1952,20 +2003,34 @@ fn load(
     converting: &AtomicBool,
 ) -> anyhow::Result<LoadedTrace> {
     let mut warnings = Vec::new();
-    let mut status_lines = Vec::new();
-    let path = match request.source {
-        open::Request::Trace(p) => p,
+    let mut opened_into_cache = false;
+    // The command is held from here on, so that no retrace removes it while it loads.
+    let (path, viewing) = match request.source {
+        // a trace opened by its path has had no conversion to hold it
+        open::Request::Trace(p) => {
+            let viewing = ingest::store::Viewing::of_trace(&p);
+            (p, viewing)
+        }
         open::Request::Ingest(src, from) => {
             let output =
                 ingest::run_cached_cancellable(&src, &request.out, &from, request.phases, cancel)?;
             for status in &output.status_lines {
                 eprintln!("{status}");
             }
-            status_lines = output.status_lines;
             warnings = output.warnings;
-            output.trace_path
+            opened_into_cache = true;
+            // the conversion took the hold before it let go of its own lock
+            (output.trace_path, output.viewing)
         }
     };
+    // Opening a command into the cache is when the cache is brought back under its limit.
+    let mut toast = None;
+    if opened_into_cache
+        && let Some(limit) = config::cache_limit()
+        && let Some(removed) = ingest::store::keep_under(limit, &path)
+    {
+        toast = Some(ingest::store::trimmed_note(removed, limit));
+    }
     let path = path
         .to_str()
         .ok_or_else(|| anyhow::anyhow!("{}: path is not utf-8", path.display()))?;
@@ -1979,7 +2044,8 @@ fn load(
         cancel,
     )?;
     loaded.notices = warnings;
-    loaded.status_lines = status_lines;
+    loaded.viewing = viewing;
+    loaded.toast = toast;
     anyhow::ensure!(!cancel.load(Ordering::Relaxed), "load canceled");
     Ok(loaded)
 }
@@ -1999,6 +2065,7 @@ impl eframe::App for App {
                 run_sel,
                 graph_path,
                 prev,
+                guess,
             } => {
                 match rx.try_recv() {
                     Err(mpsc::TryRecvError::Empty) => {}
@@ -2013,14 +2080,19 @@ impl eframe::App for App {
                         let prev = prev.take();
                         let run_sel = run_sel.take();
                         let graph_path = graph_path.take();
-                        self.state = self.finish_load(res, run_sel, graph_path, prev);
-                        // the parse is what knows the build's name
-                        if let State::Ready(r) = &self.state {
-                            let label = build_label(&r.tr, r.run_id.as_deref());
+                        let guess = *guess;
+                        self.state = self.finish_load(res, run_sel, graph_path, prev, guess);
+                        let capture = match &self.state {
+                            // the parse is what knows the command's ID and its name
+                            State::Ready(r) => Some(Some(capture_name(&r.tr, r.run_id.as_deref()))),
+                            // the window was titled for the command it has just declined to open
+                            State::Empty(Some(open::Notice::NothingToShow { .. })) => Some(None),
+                            _ => None,
+                        };
+                        if let Some(capture) = capture {
                             ui.ctx()
-                                .send_viewport_cmd(egui::ViewportCommand::Title(window_title(
-                                    label.as_deref(),
-                                    &r.tr.path,
+                                .send_viewport_cmd(egui::ViewportCommand::Title(title(
+                                    capture.as_deref(),
                                 )));
                         }
                         ui.ctx().request_repaint();
@@ -2053,26 +2125,26 @@ impl eframe::App for App {
                 if release_previous {
                     drop(prev.take());
                 }
+                // ⇧Esc closes every popup here too: the Help window, and those of the command
+                // that comes back if this load fails.
+                if help_menu::close_on_shift_escape(ui.ctx())
+                    && let Some(previous) = prev
+                {
+                    previous.close_all_popups();
+                }
+                // a help page that was up stays up while the command loads
+                let native = prev
+                    .as_ref()
+                    .map_or_else(config::native_popups, |ready| ready.native_popups);
+                help_menu::window(ui.ctx(), native);
                 ui.ctx()
                     .request_repaint_after(std::time::Duration::from_millis(60));
             }
-            State::Failed(e) => {
-                let e = e.clone();
-                egui::CentralPanel::default().show(ui, |ui| {
-                    ui.label(egui::RichText::new(format!("retrace: {e}")).size(13.0));
-                    ui.separator();
-                    ui.label("Open another Command ID, event log, or trace JSON:");
-                    let input = ui.text_edit_singleline(&mut self.recovery_input);
-                    if (ui.button("Open").clicked()
-                        || input.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter)))
-                        && !self.recovery_input.trim().is_empty()
-                    {
-                        open_req = Some(open::classify(
-                            self.recovery_input.trim(),
-                            std::env::current_dir().unwrap_or_default(),
-                        ));
-                    }
-                });
+            State::Empty(notice) => {
+                // with nothing on screen to say which checkout this is,
+                // it is the one retrace was started in
+                let root = std::env::current_dir().unwrap_or_default();
+                open_req = open::empty_screen(&mut self.empty, notice.as_ref(), &root, ui);
             }
             State::Ready(r) => {
                 update_ready(r, ui);
@@ -2209,7 +2281,6 @@ fn show_find(app: &mut Ready, ctx: &egui::Context) {
 
 pub fn update_ready(app: &mut Ready, root: &mut egui::Ui) {
     open::poll(app);
-    open::prompt_window(app, &root.ctx().clone());
     open::error_window(app, &root.ctx().clone());
     if app.command_view.actions.is_some() {
         show_find(app, &root.ctx().clone());
@@ -2260,6 +2331,7 @@ pub fn update_ready(app: &mut Ready, root: &mut egui::Ui) {
         | ctx.input(|i| i.modifiers.shift && i.key_pressed(egui::Key::Escape));
     if close_all {
         app.close_all_popups();
+        help_menu::close(ctx);
     }
     app.poll_graph();
     app.cascade.poll();
@@ -2359,23 +2431,19 @@ pub fn update_ready(app: &mut Ready, root: &mut egui::Ui) {
     }
 
     // ---- health banner (capture warnings are never silent) ----
-    if !app.open_warnings.is_empty() || !app.open_status_lines.is_empty() {
+    if !app.open_warnings.is_empty() {
         let mut dismiss = false;
         egui::Panel::top("open-warnings").show(root, |ui| {
             ui.horizontal(|ui| {
-                ui.strong("Event-log open completed");
+                ui.strong("Event-log warnings");
                 dismiss = ui.small_button("Dismiss").clicked();
             });
             for warning in &app.open_warnings {
                 ui.label(warning);
             }
-            for status in &app.open_status_lines {
-                ui.weak(status);
-            }
         });
         if dismiss {
             app.open_warnings.clear();
-            app.open_status_lines.clear();
         }
     }
     if !app.tr.health.warnings.is_empty() {
@@ -2403,6 +2471,9 @@ pub fn update_ready(app: &mut Ready, root: &mut egui::Ui) {
 
     menu_bar(app, root, ctx);
     show_toast(app, ctx);
+    open::chooser_window(app, ctx);
+    cache_ui::window(app, ctx);
+    help_menu::window(ctx, app.native_popups);
     if app.command_view.actions.is_none() {
         panels::show_panels(app, ctx);
         command_ui::show_inline(app, root);
@@ -2452,6 +2523,40 @@ fn show_toast(app: &mut Ready, ctx: &egui::Context) {
     }
 }
 
+/// A button that opens the critical path: the walker over the recorded dependency graph when the
+/// command has one, otherwise the path buck2 reported in its log. Disabled, saying why, when the
+/// command has neither. Returns whether it was clicked.
+fn critical_path_button(
+    app: &mut Ready,
+    ui: &mut egui::Ui,
+    ctx: &egui::Context,
+    label: &str,
+) -> bool {
+    let have_dag = matches!(&app.gstate, GState::Ready { dag: Some(_), .. });
+    let reported = !have_dag && reported_path::available(app);
+    let unavailable = if matches!(&app.gstate, GState::Loading(_) | GState::Building(_)) {
+        "The dependency graph is still loading"
+    } else {
+        "Needs the recorded dependency graph (buck2 build --log-action-graph) \
+         or the critical path buck2 reports in its log"
+    };
+    let clicked = ui
+        .add_enabled(have_dag || reported, egui::Button::new(label))
+        .on_hover_text("The longest chain of dependent actions")
+        .on_disabled_hover_text(unavailable)
+        .clicked();
+    if clicked {
+        if have_dag {
+            app.panels.cp = true;
+            popup_raise(ctx, "Critical path (dependency graph)");
+        } else {
+            app.panels.reported_cp = true;
+            popup_raise(ctx, reported_path::TITLE);
+        }
+    }
+    clicked
+}
+
 fn menu_bar(app: &mut Ready, root: &mut egui::Ui, ctx: &egui::Context) {
     egui::Panel::top("bar").show(root, |ui| {
         ui.horizontal(|ui| {
@@ -2475,23 +2580,7 @@ fn menu_bar(app: &mut Ready, root: &mut egui::Ui, ctx: &egui::Context) {
                     app.ensure_analysis();
                     ui.close();
                 }
-                let have_dag = matches!(&app.gstate, GState::Ready { dag: Some(_), .. });
-                let reported = !have_dag && reported_path::available(app);
-                if ui
-                    .add_enabled(have_dag || reported, egui::Button::new("Critical Path"))
-                    .on_disabled_hover_text(
-                        "Needs the recorded dependency graph (buck2 build --log-action-graph) \
-                         or the critical path buck2 reports in its log",
-                    )
-                    .clicked()
-                {
-                    if have_dag {
-                        app.panels.cp = true;
-                        popup_raise(ctx, "Critical path (dependency graph)");
-                    } else {
-                        app.panels.reported_cp = true;
-                        popup_raise(ctx, reported_path::TITLE);
-                    }
+                if critical_path_button(app, ui, ctx, "Critical Path") {
                     ui.close();
                 }
                 if ui.button("Build Timeline").clicked() {
@@ -2630,26 +2719,9 @@ fn menu_bar(app: &mut Ready, root: &mut egui::Ui, ctx: &egui::Context) {
                     app.find_focus = true;
                     ui.close();
                 }
-                if ui
-                    .add_enabled(
-                        app.command_view.actions.is_some(),
-                        egui::Button::new("Stage glossary"),
-                    )
-                    .clicked()
-                {
-                    app.panels.glossary = true;
-                    popup_raise(ctx, "Stage glossary");
-                    ui.close();
-                }
-                if ui.button("Parts of the window, and keys  ?").clicked() {
-                    app.panels.help = true;
-                    ui.close();
-                }
             });
-            if ui.button("Close popups  \u{21e7}Esc").clicked() {
-                app.close_all_popups();
-            }
             if app.command_view.actions.is_none() {
+                ui.menu_button("Help", |ui| help_menu::menu(ui, Some(app)));
                 ui.label("Command profile · no attributed completed actions");
                 if let Some(warning) = &app.graph_warning {
                     ui.label(warning);
@@ -2659,6 +2731,7 @@ fn menu_bar(app: &mut Ready, root: &mut egui::Ui, ctx: &egui::Context) {
                 }
                 return;
             }
+            critical_path_button(app, ui, ctx, "Critical path");
             if ui
                 .button("Build timeline")
                 .on_hover_text("Startup, analysis, actions and installation on one recorded clock")
@@ -2667,6 +2740,7 @@ fn menu_bar(app: &mut Ready, root: &mut egui::Ui, ctx: &egui::Context) {
                 app.panels.command = true;
                 popup_raise(ctx, "Build timeline");
             }
+            ui.menu_button("Help", |ui| help_menu::menu(ui, Some(app)));
 
             ui.separator();
             for (c, name) in CLASS_NAMES.iter().enumerate() {
@@ -2676,7 +2750,7 @@ fn menu_bar(app: &mut Ready, root: &mut egui::Ui, ctx: &egui::Context) {
                 ui.label(
                     egui::RichText::new(*name)
                         .background_color(config::class_color(c))
-                        .color(egui::Color32::BLACK)
+                        .color(config::black_or_white_on(config::class_color(c)))
                         .size(10.0),
                 );
             }
@@ -2778,7 +2852,7 @@ fn menu_bar(app: &mut Ready, root: &mut egui::Ui, ctx: &egui::Context) {
                         egui::Label::new(
                             egui::RichText::new(text)
                                 .background_color(color)
-                                .color(egui::Color32::BLACK)
+                                .color(config::black_or_white_on(color))
                                 .size(10.0),
                         )
                         .sense(egui::Sense::click()),
@@ -2793,15 +2867,6 @@ fn menu_bar(app: &mut Ready, root: &mut egui::Ui, ctx: &egui::Context) {
             }
         });
     });
-}
-
-/// Short build identity for the titlebar: the revision this binary was
-/// built from when embedded. File timestamps do not establish build identity.
-fn build_identity() -> String {
-    if let Some(rev) = option_env!("BUCK_SCM_REV").or(option_env!("VERGEN_GIT_SHA")) {
-        return rev.chars().take(12).collect();
-    }
-    "build identity not embedded".to_owned()
 }
 
 /// The short name for a capture: the target patterns the build was
@@ -2823,16 +2888,43 @@ pub fn build_label(tr: &Trace, run_id: Option<&str>) -> Option<String> {
     })
 }
 
-/// The titlebar text. The build identity always leads, because a viewer
-/// window outlives rebuilds of its own binary: a stale process silently
-/// renders a trace with fields it cannot map (an "unaccounted" band that
-/// a newer build would have named). What follows names the capture —
-/// the build's own name when we have it, the artifact path when we do
-/// not.
-fn window_title(label: Option<&str>, path: &str) -> String {
-    match label {
-        Some(l) => format!("retrace @ {} \u{2014} {l}", build_identity()),
-        None => format!("retrace @ {} \u{2014} {path}", build_identity()),
+/// What the title bar calls the command on screen: its Command ID, then its own name, which
+/// is its targets when it recorded any and the file it was read from when it did not.
+fn capture_name(tr: &Trace, run_id: Option<&str>) -> String {
+    let name = build_label(tr, run_id).unwrap_or_else(|| tr.path.clone());
+    match command_id_of(tr, run_id) {
+        Some(id) => format!("{id} \u{2014} {name}"),
+        None => name,
+    }
+}
+
+/// The Command ID of the command on screen: `run_id` when the trace has such a run. When none
+/// was asked for it is the first run's, or failing a record of any run, that of the one run the
+/// actions name. A trace can know a run by its actions alone, with no record of the run itself.
+/// A run's record can come without an ID: that is no ID to show.
+fn command_id_of<'a>(tr: &'a Trace, run_id: Option<&'a str>) -> Option<&'a str> {
+    let id = match run_id {
+        Some(id) => {
+            let known = tr.runs.iter().any(|run| run.run == id)
+                || tr.run_ids.iter().any(|known| known == id);
+            known.then_some(id)
+        }
+        None => match (tr.runs.first(), tr.run_ids.as_slice()) {
+            (Some(run), _) => Some(run.run.as_str()),
+            (None, [only]) => Some(only.as_str()),
+            // with several runs and none chosen, no one command is on screen
+            (None, _) => None,
+        },
+    };
+    id.filter(|id| !id.is_empty())
+}
+
+/// The titlebar text: the program's name, then what names the `capture` on screen. A window
+/// with no command in it has none.
+fn title(capture: Option<&str>) -> String {
+    match capture {
+        Some(capture) => format!("retrace \u{2014} {capture}"),
+        None => "retrace".to_owned(),
     }
 }
 
@@ -2852,7 +2944,7 @@ pub fn run_with_graph(
     ingest_phases: bool,
 ) -> anyhow::Result<()> {
     run_request(
-        open::Request::Trace(path.into()),
+        Some(open::Request::Trace(path.into())),
         run_sel,
         opts,
         graph_path,
@@ -2861,16 +2953,20 @@ pub fn run_with_graph(
     )
 }
 
-/// Open an unresolved CLI source without blocking on ingestion before the UI.
+/// Open the window on an unresolved CLI source without blocking on ingestion, or on the empty
+/// window when there is no source.
 pub fn run_request(
-    request: open::Request,
+    request: Option<open::Request>,
     run_sel: Option<String>,
     opts: &parse::LoadOpts,
     graph_path: Option<String>,
     ingest_out: Option<std::path::PathBuf>,
     ingest_phases: bool,
 ) -> anyhow::Result<()> {
-    let title = window_title(None, &request.label());
+    // A window's lists may ask the record of commands, where this build has one.
+    crate::remote::allow();
+    // Until the command is read, the window is titled for what was asked for.
+    let title = title(request.as_ref().map(open::Request::label).as_deref());
     let app = App::initial(
         request,
         run_sel,
@@ -3018,6 +3114,15 @@ mod tests {
     }
 
     #[test]
+    fn no_initial_source_opens_the_empty_window_without_loading() {
+        let app = App::initial(None, None, &parse::LoadOpts::default(), None, None, false);
+        assert!(
+            matches!(app.state, State::Empty(None)),
+            "with nothing to open, the window offers a choice and no error"
+        );
+    }
+
+    #[test]
     fn initial_open_preserves_cli_selectors_before_any_result() {
         let opts = parse::LoadOpts {
             threads: 1,
@@ -3025,7 +3130,9 @@ mod tests {
         };
         let out = crate::temp_path("initial-open-cache");
         let app = App::initial(
-            open::Request::Trace(crate::temp_path("missing-initial-trace.json")),
+            Some(open::Request::Trace(crate::temp_path(
+                "missing-initial-trace.json",
+            ))),
             Some("chosen-run".into()),
             &opts,
             Some("chosen-graph.json".into()),
@@ -3038,13 +3145,17 @@ mod tests {
         assert!(app.ingest_phases);
         assert_eq!(app.opts.threads, 1);
         let State::Loading {
-            converting, prev, ..
+            converting,
+            prev,
+            guess,
+            ..
         } = &app.state
         else {
             panic!("initial source should be resolved asynchronously")
         };
         assert!(!converting.load(Ordering::Relaxed));
         assert!(prev.is_none());
+        assert!(!guess, "a trace named on the command line is not a guess");
     }
 
     #[test]
@@ -3096,6 +3207,7 @@ mod tests {
             converting,
             path,
             prev,
+            guess,
             ..
         } = &state
         else {
@@ -3105,6 +3217,7 @@ mod tests {
         assert!(converting.load(Ordering::Relaxed));
         assert_eq!(path, "the newest local command");
         assert!(prev.is_none());
+        assert!(guess, "`--last` into an empty window is a guess");
         advance_tx.send(()).unwrap();
         phase_rx.recv_timeout(timeout).unwrap();
         assert!(!converting.load(Ordering::Relaxed));
@@ -3123,7 +3236,7 @@ mod tests {
             },
             ingest_out: None,
             ingest_phases: false,
-            recovery_input: String::new(),
+            empty: open::Chooser::default(),
         }
     }
 
@@ -3166,7 +3279,7 @@ mod tests {
         assert!(run_sel.is_none() && graph_path.is_none());
         let result = rx.recv_timeout(std::time::Duration::from_secs(60)).unwrap();
         assert!(result.is_err());
-        app.state = app.finish_load(result, run_sel, graph_path, prev);
+        app.state = app.finish_load(result, run_sel, graph_path, prev, false);
         assert_reload_retains_selectors(&mut app);
     }
 
@@ -3186,25 +3299,111 @@ mod tests {
     #[test]
     fn open_commits_selectors_only_after_run_selection_succeeds() {
         let mut app = app_with_reload_selectors();
-        app.recovery_input = "stale recovery path".to_owned();
+        app.empty.text = "stale recovery path".to_owned();
+        // a file dialog that the start screen has up
+        let (dialog, picking) = std::sync::mpsc::channel();
+        app.empty.picking = Some(picking);
         let path = crate::testdata("smoke-trace.json");
         let loaded = load_pipeline::load(&path, &app.opts, None, false);
         let previous = app.take_ready();
-        app.state = app.finish_load(loaded, Some("missing-run".into()), None, previous);
+        app.state = app.finish_load(loaded, Some("missing-run".into()), None, previous, false);
         assert_eq!(app.run_sel.as_deref(), Some("old-run"));
         assert_eq!(app.graph_path.as_deref(), Some("old-explicit-graph.json"));
         let State::Ready(ready) = &app.state else {
             panic!("invalid run selection must restore the previous command")
         };
         assert!(ready.open.err.is_some());
-        assert_eq!(app.recovery_input, "stale recovery path");
+        assert_eq!(app.empty.text, "stale recovery path");
+        assert!(
+            app.empty.picking.is_some(),
+            "a load that fails leaves the dialog with the start screen"
+        );
 
         let loaded = load_pipeline::load(&path, &app.opts, None, false);
         let previous = app.take_ready();
-        app.state = app.finish_load(loaded, None, None, previous);
+        app.state = app.finish_load(loaded, None, None, previous, false);
         assert!(matches!(app.state, State::Ready(_)));
         assert!(app.run_sel.is_none() && app.graph_path.is_none());
-        assert!(app.recovery_input.is_empty());
+        assert!(app.empty.text.is_empty());
+
+        // The dialog went with the window: what is picked in it opens over the command.
+        let picked = std::path::PathBuf::from("/tmp/picked-later-trace.json");
+        dialog.send(Some(picked.clone())).unwrap();
+        let State::Ready(ready) = &mut app.state else {
+            panic!("the command should be open")
+        };
+        open::poll(ready);
+        assert!(
+            matches!(&ready.open.req, Some(open::Request::Trace(path)) if *path == picked),
+            "a file picked in the start screen's dialog after a command opened should open"
+        );
+
+        // A dialog that the open command has up goes on to the command that replaces it.
+        let (dialog, picking) = std::sync::mpsc::channel();
+        ready.open.req = None;
+        ready.open.picking = Some(picking);
+        let loaded = load_pipeline::load(&path, &app.opts, None, false);
+        let previous = app.take_ready();
+        app.state = app.finish_load(loaded, None, None, previous, false);
+        let picked = std::path::PathBuf::from("/tmp/picked-over-the-next-trace.json");
+        dialog
+            .send(Some(picked.clone()))
+            .expect("the dialog should still have a window to tell what was picked");
+        let State::Ready(ready) = &mut app.state else {
+            panic!("the next command should be open")
+        };
+        open::poll(ready);
+        assert!(
+            matches!(&ready.open.req, Some(open::Request::Trace(path)) if *path == picked),
+            "a file picked in a dialog that the replaced command had up should open"
+        );
+    }
+
+    #[test]
+    fn a_guessed_command_that_ran_no_actions_gives_way_to_the_command_list() {
+        let opts = parse::LoadOpts::default();
+        let load = |name: &str| load_pipeline::load(&crate::testdata(name), &opts, None, false);
+        let mut app = App::initial(None, None, &opts, None, None, false);
+
+        app.state = app.finish_load(load("command-only-trace.json"), None, None, None, true);
+        let State::Empty(Some(open::Notice::NothingToShow { command_id })) = &app.state else {
+            panic!("`--last` should not open on a command with no timeline")
+        };
+        let declined = command_id.clone();
+        assert!(
+            declined.is_some(),
+            "the notice should name the command that was not opened"
+        );
+
+        app.state = app.finish_load(load("command-only-trace.json"), None, None, None, false);
+        let State::Ready(ready) = &app.state else {
+            panic!("the same command chosen on purpose should open")
+        };
+        assert!(
+            ready.command_view.actions.is_none(),
+            "the same command chosen on purpose should open on its command profile"
+        );
+        assert_eq!(
+            declined.as_deref(),
+            ready.tr.runs.first().map(|run| run.run.as_str()),
+            "the notice should name the command by its Command ID"
+        );
+
+        app.state = app.finish_load(load("smoke-trace.json"), None, None, None, true);
+        assert!(
+            matches!(&app.state, State::Ready(r) if r.command_view.actions.is_some()),
+            "a guessed command with actions should open as before"
+        );
+    }
+
+    #[test]
+    fn conversion_warnings_reach_the_window() {
+        let path = crate::testdata("smoke-trace.json");
+        let mut loaded = load_pipeline::load(&path, &parse::LoadOpts::default(), None, false)
+            .expect("should load the smoke trace");
+        loaded.notices = vec!["only the readable prefix is shown".to_owned()];
+        let ready = Ready::from_loaded(loaded, None, None).expect("should select the only run");
+        assert_eq!(ready.open_warnings, ["only the readable prefix is shown"]);
     }
 
     #[test]
@@ -3640,7 +3839,7 @@ mod tests {
         // the full-window message
         assert!(matches!(
             restore(None, "no such file".to_owned()),
-            State::Failed(_)
+            State::Empty(Some(open::Notice::Failed(_)))
         ));
     }
 
@@ -3744,11 +3943,10 @@ mod tests {
             build_label(&tr, None).as_deref(),
             Some("igios-no-extensions")
         );
-        assert!(
-            window_title(build_label(&tr, None).as_deref(), &tr.path)
-                .ends_with(" \u{2014} igios-no-extensions"),
-            "{}",
-            window_title(build_label(&tr, None).as_deref(), &tr.path)
+        assert_eq!(
+            title(Some(&capture_name(&tr, None))),
+            "retrace \u{2014} r1 \u{2014} igios-no-extensions",
+            "the title names the command by its ID, then by its targets"
         );
 
         // recovered from a pre-existing capture's argv
@@ -3774,7 +3972,81 @@ mod tests {
         // nothing recoverable: the window still says which file it holds
         let tr = write("none", "\"argv\":[\"buck2\",\"build\"]");
         assert_eq!(build_label(&tr, None), None);
-        assert!(window_title(None, &tr.path).ends_with(&tr.path));
+        assert_eq!(capture_name(&tr, None), format!("r1 \u{2014} {}", tr.path));
+    }
+
+    #[test]
+    fn the_title_names_the_command_on_screen() {
+        assert_eq!(title(None), "retrace", "a window with no command in it");
+        assert_eq!(
+            title(Some("the newest local command")),
+            "retrace \u{2014} the newest local command",
+            "while a command loads, the window is titled for what was asked for"
+        );
+        assert_eq!(
+            title(Some("b3a1820a-d7e2-42e9-a266-b15533946c01 \u{2014} //a:a")),
+            "retrace \u{2014} b3a1820a-d7e2-42e9-a266-b15533946c01 \u{2014} //a:a"
+        );
+    }
+
+    /// A trace can hold several commands: the title names the one on screen.
+    #[test]
+    fn the_title_names_the_run_that_was_asked_for() {
+        let dir = std::env::temp_dir();
+        let path = dir.join(format!("retrace-title-{}-runs.json", std::process::id()));
+        let run = |id: &str, target: &str| {
+            format!(
+                "{{\"ph\":\"M\",\"cat\":\"run\",\"name\":\"run_start\",\"ts\":1000,\"pid\":1,\
+                 \"args\":{{\"run\":\"{id}\",\"targets\":[\"{target}\"]}}}},\n"
+            )
+        };
+        std::fs::write(
+            &path,
+            format!("[\n{}{}", run("first", "//a:a"), run("second", "//b:b")),
+        )
+        .unwrap();
+        let tr = parse::parse(path.to_str().unwrap()).unwrap();
+        std::fs::remove_file(&path).unwrap();
+        assert_eq!(capture_name(&tr, None), "first \u{2014} //a:a");
+        assert_eq!(capture_name(&tr, Some("second")), "second \u{2014} //b:b");
+        assert_eq!(
+            capture_name(&tr, Some("no such run")),
+            tr.path,
+            "a run the trace does not have has no ID to show"
+        );
+
+        // A trace can know a run by its actions alone, with no record of the run itself.
+        let path = dir.join(format!("retrace-title-{}-actions.json", std::process::id()));
+        std::fs::write(
+            &path,
+            "[\n{\"ph\":\"X\",\"cat\":\"recipe\",\"name\":\"a (rustc)\",\"ts\":1000,\"dur\":10,\
+             \"pid\":1,\"tid\":0,\"args\":{\"run\":\"only-on-actions\"}},\n",
+        )
+        .unwrap();
+        let tr = parse::parse(path.to_str().unwrap()).unwrap();
+        std::fs::remove_file(&path).unwrap();
+        assert!(tr.runs.is_empty(), "the trace has no record of a run");
+        assert_eq!(
+            capture_name(&tr, Some("only-on-actions")),
+            format!("only-on-actions \u{2014} {}", tr.path)
+        );
+        assert_eq!(
+            capture_name(&tr, None),
+            format!("only-on-actions \u{2014} {}", tr.path),
+            "the one run the actions name is the one on screen, chosen or not"
+        );
+
+        // A run whose record gives no ID has none to show.
+        let path = dir.join(format!("retrace-title-{}-unnamed.json", std::process::id()));
+        std::fs::write(
+            &path,
+            "[\n{\"ph\":\"M\",\"cat\":\"run\",\"name\":\"run_start\",\"ts\":1000,\"pid\":1,\
+             \"args\":{\"targets\":[\"//a:a\"]}},\n",
+        )
+        .unwrap();
+        let tr = parse::parse(path.to_str().unwrap()).unwrap();
+        std::fs::remove_file(&path).unwrap();
+        assert_eq!(capture_name(&tr, None), "//a:a");
     }
 
     /// The frontier is both the button count and the list behind it, so
@@ -3912,7 +4184,7 @@ mod tests {
     /// files and terminal status lines only, `config` hands its
     /// complaints about a bad file to stderr before the window opens,
     /// and `help` prints to the terminal.
-    const NO_DRAWN_TEXT: &[&str] = &["config", "graph", "help", "ingest", "interrupt"];
+    const NO_DRAWN_TEXT: &[&str] = &["build_id", "config", "graph", "help", "ingest", "interrupt"];
 
     /// Every source that produces text the window draws. A symbol is
     /// only ever a `\u{...}` escape or a literal in one of these, so
@@ -3922,18 +4194,37 @@ mod tests {
         ("activity.rs", include_str!("activity.rs")),
         ("command_profile.rs", include_str!("command_profile.rs")),
         ("gui.rs", include_str!("gui.rs")),
+        ("gui/cache_ui.rs", include_str!("gui/cache_ui.rs")),
         ("gui/canvas.rs", include_str!("gui/canvas.rs")),
         ("gui/cascade.rs", include_str!("gui/cascade.rs")),
         ("gui/command_ui.rs", include_str!("gui/command_ui.rs")),
         ("gui/detail_ui.rs", include_str!("gui/detail_ui.rs")),
         ("gui/execution_ui.rs", include_str!("gui/execution_ui.rs")),
+        ("gui/help_menu.rs", include_str!("gui/help_menu.rs")),
+        ("gui/markdown.rs", include_str!("gui/markdown.rs")),
+        // the Help menu's pages
+        ("README.md", include_str!("../README.md")),
+        ("docs/contract.md", include_str!("../docs/contract.md")),
+        ("docs/execution.md", include_str!("../docs/execution.md")),
+        (
+            "docs/getting-started.md",
+            include_str!("../docs/getting-started.md"),
+        ),
+        (
+            "docs/integrations.md",
+            include_str!("../docs/integrations.md"),
+        ),
+        ("docs/stages.md", include_str!("../docs/stages.md")),
         ("gui/reported_path.rs", include_str!("gui/reported_path.rs")),
         ("gui/open.rs", include_str!("gui/open.rs")),
+        // why a record of commands gave no answer is said in the list
+        ("remote.rs", include_str!("remote.rs")),
         ("gui/panels.rs", include_str!("gui/panels.rs")),
         ("gui/stagebar.rs", include_str!("gui/stagebar.rs")),
         ("gui/widgets.rs", include_str!("gui/widgets.rs")),
         ("analyses.rs", include_str!("analyses.rs")),
         ("blast.rs", include_str!("blast.rs")),
+        ("command_line.rs", include_str!("command_line.rs")),
         ("dag.rs", include_str!("dag.rs")),
         ("detail.rs", include_str!("detail.rs")),
         ("execution.rs", include_str!("execution.rs")),

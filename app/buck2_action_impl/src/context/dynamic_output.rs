@@ -22,14 +22,15 @@ use buck2_dynamic_actions::dynamic_actions::StarlarkDynamicActionsData;
 use buck2_dynamic_actions::dynamic_value::StarlarkDynamicValue;
 use buck2_dynamic_actions::output_binder::DynamicActionsOutputArtifactBinder;
 use buck2_dynamic_actions::params::DynamicLambdaParams;
-use buck2_dynamic_actions::params::DynamicLambdaStaticFields;
+use buck2_dynamic_actions::params::DynamicLambdaParamsDataBuilder;
+use buck2_dynamic_actions::params::DynamicLambdaStaticFieldsBuilder;
 use buck2_dynamic_actions::storage::DynamicLambdaParamsStorageImpl;
 use buck2_error::conversion::from_any_with_tag;
 use buck2_error::internal_error;
 use dupe::Dupe;
 use mini_vec::MiniBoxSlice;
-use starlark::environment::MethodsBuilder;
-use starlark::starlark_module;
+use starlark::environment::MemberTable;
+use starlark::starlark_methods;
 use starlark::values::EmptyList;
 use starlark::values::Heap;
 use starlark::values::Value;
@@ -60,8 +61,8 @@ fn output_artifacts_to_lambda_build_artifacts<'v>(
     Ok(outputs)
 }
 
-#[starlark_module]
-pub(crate) fn analysis_actions_methods_dynamic_output(methods: &mut MethodsBuilder) {
+#[starlark_methods]
+pub(crate) static DYNAMIC_OUTPUT_METHODS: MemberTable<AnalysisActions> = {
     /// `dynamic_output` allows a rule to use information that was not available when the rule was
     /// first run at analysis time. Examples include things like Distributed ThinLTO (where the
     /// index file is created by another action) or OCaml builds (where the dependencies are created
@@ -99,6 +100,7 @@ pub(crate) fn analysis_actions_methods_dynamic_output(methods: &mut MethodsBuild
     /// This can be accomplished by putting the analysis for that artifact behind a `dynamic_output`
     /// with an empty `dynamic` list. The `dynamic_output`'s function will not be run unless one of
     /// the actions it outputs is actually requested as part of the build.
+    #[starlark(method)]
     fn dynamic_output<'v>(
         this: &'v AnalysisActions<'v>,
         #[starlark(require = named)] dynamic: ValueOf<
@@ -113,14 +115,20 @@ pub(crate) fn analysis_actions_methods_dynamic_output(methods: &mut MethodsBuild
             'v,
             StarlarkListOrTuple<'v, StarlarkOutputArtifactView<'v>>,
         >,
-        #[starlark(require = named)] f: StarlarkCallable<
+        #[starlark(require = named)] f: ValueOf<
             'v,
-            (
-                Value<'static>,
-                StarlarkDict<'static, StarlarkArtifactView<'static>, StarlarkArtifactValue>,
-                StarlarkDict<'static, StarlarkArtifactView<'static>, StarlarkArtifactView<'static>>,
-            ),
-            NoneType,
+            StarlarkCallable<
+                (
+                    Value<'static>,
+                    StarlarkDict<'static, StarlarkArtifactView<'static>, StarlarkArtifactValue>,
+                    StarlarkDict<
+                        'static,
+                        StarlarkArtifactView<'static>,
+                        StarlarkArtifactView<'static>,
+                    >,
+                ),
+                NoneType,
+            >,
         >,
     ) -> starlark::Result<NoneType> {
         // TODO(nga): delete.
@@ -146,7 +154,7 @@ pub(crate) fn analysis_actions_methods_dynamic_output(methods: &mut MethodsBuild
         let artifact_values = dynamic
             .try_items::<StarlarkArtifactView>()
             .map(|x| x?.non_promise_artifact())
-            .collect::<buck2_error::Result<_>>()?;
+            .collect::<buck2_error::Result<Vec<_>>>()?;
 
         let attributes = this.attributes;
         let plugins = this.plugins;
@@ -162,19 +170,20 @@ pub(crate) fn analysis_actions_methods_dynamic_output(methods: &mut MethodsBuild
         let outputs = output_artifacts_to_lambda_build_artifacts(&key, outputs)?;
 
         // Registration
-        let lambda_params = DynamicLambdaParams {
+        let lambda_params = DynamicLambdaParamsDataBuilder {
             attributes,
             plugins,
             lambda: f.erase(),
             attr_values: None,
             outputs,
-            static_fields: DynamicLambdaStaticFields {
+            static_fields: DynamicLambdaStaticFieldsBuilder {
                 artifact_values,
                 dynamic_values: MiniBoxSlice::new(),
                 execution_platform,
             },
-        };
-        lambda_params_storage.set_dynamic_actions(key, lambda_params)?;
+        }
+        .into_box();
+        lambda_params_storage.set_dynamic_actions(key, DynamicLambdaParams::new(lambda_params))?;
         Ok(NoneType)
     }
 
@@ -240,6 +249,7 @@ pub(crate) fn analysis_actions_methods_dynamic_output(methods: &mut MethodsBuild
     /// overview of dynamic dependencies in buck2.
     ///
     /// For a guide on using this with BXL, see [How to run actions based on the content of artifacts](../../../bxl/how_tos/how_to_run_actions_based_on_the_content_of_artifact).
+    #[starlark(method)]
     fn dynamic_output_new<'v>(
         this: &'v AnalysisActions<'v>,
         #[starlark(require = pos)] dynamic_actions: ValueOf<'v, StarlarkDynamicActions<'v>>,
@@ -275,20 +285,22 @@ pub(crate) fn analysis_actions_methods_dynamic_output(methods: &mut MethodsBuild
         let dynamic_values = attr_values.dynamic_values();
 
         // Registration
-        let lambda_params = DynamicLambdaParams {
+        let lambda_params = DynamicLambdaParamsDataBuilder {
             attributes: None,
             plugins: None,
             lambda: callable.implementation.erase(),
             attr_values: Some((attr_values, callable)),
             outputs,
-            static_fields: DynamicLambdaStaticFields {
+            static_fields: DynamicLambdaStaticFieldsBuilder {
                 artifact_values,
                 dynamic_values,
                 execution_platform,
             },
-        };
+        }
+        .into_box();
 
-        lambda_params_storage.set_dynamic_actions(key.dupe(), lambda_params)?;
+        lambda_params_storage
+            .set_dynamic_actions(key.dupe(), DynamicLambdaParams::new(lambda_params))?;
 
         Ok(ValueOf::alloc(
             heap,
@@ -299,4 +311,4 @@ pub(crate) fn analysis_actions_methods_dynamic_output(methods: &mut MethodsBuild
             },
         ))
     }
-}
+};

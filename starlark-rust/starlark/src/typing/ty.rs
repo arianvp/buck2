@@ -43,15 +43,17 @@ use crate::typing::error::TypingNoContextError;
 use crate::typing::function::TyCustomFunction;
 use crate::typing::function::TyCustomFunctionImpl;
 use crate::typing::function::TyFunction;
+use crate::typing::nominal::TyNominal;
 use crate::typing::small_arc_vec::SmallArcVec1;
-use crate::typing::starlark_value::HasTyVTable;
 use crate::typing::starlark_value::TyStarlarkValue;
-use crate::typing::structs::TyStruct;
+use crate::typing::structural::TyStructural;
 use crate::typing::tuple::TyTuple;
+use crate::typing::user::TyUser;
 use crate::values::StarlarkValue;
 use crate::values::Value;
 use crate::values::types::bool::value::StarlarkBool;
 use crate::values::typing::never::TypingNever;
+use crate::values::typing::type_compiled::compiled::TypeCompiled;
 
 /// A typing operation wasn't able to produce a precise result,
 /// so made some kind of approximation.
@@ -144,7 +146,7 @@ impl Ty {
     /// This type is `TyStarlarkValue`.
     pub(crate) fn is_starlark_value(&self) -> Option<TyStarlarkValue> {
         match self.iter_union() {
-            [TyBasic::StarlarkValue(x)] => Some(*x),
+            [x] => x.as_starlark_value(),
             _ => None,
         }
     }
@@ -211,17 +213,9 @@ impl Ty {
         Ty::basic(TyBasic::dict(key, value))
     }
 
-    pub(crate) fn any_dict() -> Self {
-        Self::dict(Ty::any(), Ty::any())
-    }
-
     /// Create a set type.
     pub fn set(item: Ty) -> Self {
         Ty::basic(TyBasic::set(item))
-    }
-
-    pub(crate) fn any_set() -> Self {
-        Self::set(Ty::any())
     }
 
     /// Create a tuple of two elements
@@ -271,11 +265,11 @@ impl Ty {
     }
 
     pub(crate) fn any_struct() -> Self {
-        Ty::custom(TyStruct::any())
+        Ty::structural(TyStructural::any())
     }
 
     /// Type from the implementation of [`StarlarkValue`].
-    pub const fn starlark_value<'v, T: StarlarkValue<'v> + HasTyVTable>() -> Self {
+    pub const fn starlark_value<'v, T: StarlarkValue<'v>>() -> Self {
         Ty::basic(TyBasic::starlark_value::<T>())
     }
 
@@ -349,9 +343,9 @@ impl Ty {
                 ArcTy::union2(x_k, y_k),
                 ArcTy::union2(x_v, y_v),
             )),
-            (TyBasic::Custom(x), TyBasic::Custom(y)) => match TyCustom::union2(x, y) {
-                Ok(u) => Either::Left(TyBasic::Custom(u)),
-                Err((x, y)) => Either::Right((TyBasic::Custom(x), TyBasic::Custom(y))),
+            (TyBasic::Structural(x), TyBasic::Structural(y)) => match TyStructural::union2(x, y) {
+                Ok(u) => Either::Left(TyBasic::Structural(u)),
+                Err((x, y)) => Either::Right((TyBasic::Structural(x), TyBasic::Structural(y))),
             },
             xy => Either::Right(xy),
         });
@@ -414,6 +408,16 @@ impl Ty {
         }
     }
 
+    /// A structural type.
+    pub(crate) fn structural(t: TyStructural) -> Self {
+        Ty::basic(TyBasic::Structural(Arc::new(t)))
+    }
+
+    /// A user-defined type.
+    pub fn user(t: TyUser) -> Self {
+        Ty::basic(TyBasic::Nominal(TyNominal::user(t)))
+    }
+
     /// Create a custom type.
     /// This is called from generated code.
     pub fn custom(t: impl TyCustomImpl) -> Self {
@@ -428,12 +432,20 @@ impl Ty {
         Ty::custom(TyCustomFunction(f))
     }
 
-    /// Typechecker type of value.
+    /// The type of `value`: the type of every value of its Rust type, or what the value says
+    /// that is finer than that, such as the signature of a function.
     pub fn of_value(value: Value) -> Ty {
-        match value.get_ref().typechecker_ty() {
-            Some(t) => t,
-            _ => value.get_type_starlark_repr(),
-        }
+        value.get_ref().value_ty()
+    }
+
+    /// The type that `value` denotes where a type is written: `int` for the function `int`,
+    /// a record's type for its record type, `list[str]` for the value of `list[str]`. An error
+    /// if `value` is not a type.
+    ///
+    /// It is not [`of_value`](Ty::of_value), the type `value` is of: the function `int` is of
+    /// a function type.
+    pub fn denoted_by(value: Value<'_>) -> anyhow::Result<Ty> {
+        TypeCompiled::ty_denoted_by(value)
     }
 
     /// Check if the value of this type can be called with given arguments and expected return type.
@@ -569,7 +581,9 @@ mod tests {
     use super::*;
     use crate::typing::ParamSpec;
     use crate::typing::function::TyFunction;
+    use crate::typing::user::TyUserParams;
     use crate::values::dict::value::FrozenDict;
+    use crate::values::typing::TypeInstanceId;
 
     fn round_trip(ty: &Ty) -> Ty {
         let mut ser = TestingSerializer::new();
@@ -664,6 +678,39 @@ mod tests {
                 );
             }
             _ => panic!("expected TyBasic::Custom"),
+        }
+    }
+
+    #[test]
+    fn test_round_trip_user_defined_type_keeps_one_allocation() {
+        // Two `Ty` values of one user-defined type share its `TyUser`, and share it again
+        // after a round trip.
+        let ty1 = Ty::user(
+            TyUser::new(
+                "Rec".to_owned(),
+                TyStarlarkValue::new::<FrozenDict>(),
+                TypeInstanceId::for_test(&"rec"),
+                TyUserParams::default(),
+            )
+            .unwrap(),
+        );
+        let ty2 = ty1.dupe();
+
+        let mut ser = TestingSerializer::new();
+        ty1.pagable_serialize(&mut ser).unwrap();
+        ty2.pagable_serialize(&mut ser).unwrap();
+        let bytes = ser.finish();
+
+        let mut de = TestingDeserializer::new(&bytes);
+        let restored1 = Ty::pagable_deserialize(&mut de).unwrap();
+        let restored2 = Ty::pagable_deserialize(&mut de).unwrap();
+        assert_eq!(ty1, restored1);
+        assert_eq!(ty2, restored2);
+        match (restored1.iter_union(), restored2.iter_union()) {
+            ([TyBasic::Nominal(a)], [TyBasic::Nominal(b)]) => {
+                assert!(std::ptr::eq(a.as_user().unwrap(), b.as_user().unwrap()));
+            }
+            _ => panic!("expected a nominal type"),
         }
     }
 

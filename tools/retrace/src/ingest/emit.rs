@@ -536,6 +536,30 @@ mod execution_tests {
         }
     }
 
+    /// The viewer says where an action ran from the name its kind is given here, so every
+    /// kind that has a name has to be one the viewer knows.
+    #[test]
+    fn the_viewer_knows_where_an_action_of_every_named_kind_ran() {
+        // far more numbers than Buck2 has kinds
+        let named: Vec<String> = (1..1000)
+            .map(exec_kind_name)
+            .take_while(|name| !name.starts_with("kind_"))
+            .collect();
+        assert!(named.len() >= 13, "{named:?}");
+        for name in named {
+            assert_ne!(
+                crate::detail::Ran::of(&json!({"kind": name})),
+                crate::detail::Ran::Unknown,
+                "{name}"
+            );
+        }
+        assert_eq!(
+            crate::detail::Ran::of(&json!({"kind": exec_kind_name(0)})),
+            crate::detail::Ran::Unknown,
+            "a kind that was not set says nothing"
+        );
+    }
+
     #[test]
     fn cache_stage_totals_recover_old_logs_and_round_trip_new_diagnostics() {
         for timings in [false, true] {
@@ -2472,10 +2496,8 @@ fn emit_with_options_and_execution(
     let capture = CAPTURE_PLACEHOLDER;
     let dep_capture = scan.capture_state();
     let dep_capture_json = dep_capture.to_json();
-    let outcome = match scan.command_profile.result_outcome.as_deref() {
-        Some("success") => Outcome::Success,
-        Some("failed" | "tests-failed") => Outcome::Failed,
-        _ => match scan.build_errors {
+    let outcome = Outcome::from_recorded_result(scan.command_profile.result_outcome.as_deref())
+        .unwrap_or(match scan.build_errors {
             Some(n) => {
                 if n > 0 {
                     Outcome::Failed
@@ -2488,8 +2510,7 @@ fn emit_with_options_and_execution(
                 Some(false) => Outcome::Failed,
                 _ => Outcome::Unknown,
             },
-        },
-    };
+        });
     let empty: Vec<StageRec> = Vec::new();
 
     // Pass 1, scan order: the dedup ordinal behind each display name,

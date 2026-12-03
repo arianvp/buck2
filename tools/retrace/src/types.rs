@@ -189,6 +189,16 @@ pub enum Outcome {
 }
 
 impl Outcome {
+    /// What a command's recorded result says about how it ended, in the words the command
+    /// profile keeps it in. `None` when it kept none, or one that does not say.
+    pub fn from_recorded_result(result: Option<&str>) -> Option<Outcome> {
+        match result {
+            Some("success") => Some(Outcome::Success),
+            Some("failed" | "tests-failed") => Some(Outcome::Failed),
+            _ => None,
+        }
+    }
+
     /// The one reading of a `run_end` every consumer shares: the
     /// `outcome` string when the record carries one, else the
     /// `result`/`exit` integer. An absent or null value is unknown.
@@ -1161,11 +1171,17 @@ impl Trace {
     /// on the command line. Empty when the capture records none and the
     /// argv recovery found nothing.
     pub fn run_targets(&self, run_id: Option<&str>) -> &[String] {
-        let r = match run_id {
+        self.run_named(run_id)
+            .and_then(|r| r.targets.as_deref())
+            .unwrap_or(&[])
+    }
+
+    /// The run with the Command ID `run_id`, or the trace's first run when none is asked for.
+    pub fn run_named(&self, run_id: Option<&str>) -> Option<&RunInfo> {
+        match run_id {
             Some(id) => self.runs.iter().find(|r| r.run == id),
             None => self.runs.first(),
-        };
-        r.and_then(|r| r.targets.as_deref()).unwrap_or(&[])
+        }
     }
 }
 

@@ -85,8 +85,6 @@ use crate::eval::runtime::params::spec::ParametersSpecPrototype;
 use crate::eval::runtime::profile::instant::ProfilerInstant;
 use crate::eval::runtime::slots::LocalSlotId;
 use crate::eval::runtime::slots::LocalSlotIdCapturedOrNot;
-use crate::register_starlark_any;
-use crate::register_starlark_any_complex;
 use crate::static_starlark_value;
 use crate::typing::ParamSpec;
 use crate::typing::Ty;
@@ -475,8 +473,6 @@ pub(crate) struct DefInfo<'f> {
     pub(crate) globals: ValueTyped<'f, StarlarkAny<Globals>>,
 }
 
-register_starlark_any_complex!(frozen DefInfo<'_>);
-
 /// A [`DefInfo`] as the value it is allocated as, at the brand of the heap it lives in.
 pub(crate) type DefInfoValue<'f> = FrozenValueTyped<'f, StarlarkAnyComplex<DefInfo<'f>>>;
 
@@ -737,7 +733,7 @@ impl<'v> Def<'v> {
     }
 }
 
-#[starlark_value(type = FUNCTION_TYPE, frozen_vtable, alloc = complex)]
+#[starlark_value(type = FUNCTION_TYPE, alloc = complex_and_frozen)]
 impl<'v> StarlarkValue<'v> for Def<'v> {
     fn name_for_call_stack(this: &Self) -> String {
         this.def_info.value.name.as_str().to_owned()
@@ -771,8 +767,8 @@ impl<'v> StarlarkValue<'v> for Def<'v> {
         DocItem::Member(DocMember::Function(function_docs))
     }
 
-    fn typechecker_ty(this: &Self) -> Option<Ty> {
-        Some(this.def_info.value.ty.clone())
+    fn value_ty(this: &Self) -> Ty {
+        this.def_info.value.ty.clone()
     }
 
     fn write_hash(this: &Self, hasher: &mut StarlarkHasher) {
@@ -977,5 +973,3 @@ impl<'v> Def<'v> {
         }
     }
 }
-
-register_starlark_any!(CopySlotFromParent);

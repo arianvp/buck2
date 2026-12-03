@@ -29,9 +29,9 @@ use dupe::Dupe;
 use starlark::any::ProvidesStaticType;
 use starlark::codemap::FileSpan;
 use starlark::environment::GlobalsBuilder;
-use starlark::environment::MethodsBuilder;
+use starlark::environment::MemberTable;
 use starlark::eval::Evaluator;
-use starlark::starlark_module;
+use starlark::starlark_methods;
 use starlark::values::Heap;
 use starlark::values::NoSerialize;
 use starlark::values::StarlarkValue;
@@ -108,17 +108,15 @@ impl Display for StarlarkAnonTarget<'_> {
     }
 }
 
-#[starlark_value(type = "AnonTarget", no_freeze, methods = anon_target_methods)]
-impl<'v> StarlarkValue<'v> for StarlarkAnonTarget<'v> {}
-
 /// Accessors to the promise of the anon rule and the promised artifacts associated with the rule.
-#[starlark_module]
-fn anon_target_methods(builder: &mut MethodsBuilder) {
+#[starlark_value(type = "AnonTarget", no_freeze)]
+impl<'v> StarlarkValue<'v> for StarlarkAnonTarget<'v> {
     /// Returns a dict where the key is the promise artifact's name, and the value is the `StarlarkPromiseArtifact`.
     ///
     /// To get a promise artifact where the short path is accessible, call `ctx.actions.assert_short_path(...)` and
     /// pass in the artifact retrieved from this dict.
-    fn artifacts<'v>(
+    #[starlark(method)]
+    fn artifacts(
         this: &StarlarkAnonTarget<'v>,
         eval: &mut Evaluator<'v, '_, '_>,
     ) -> starlark::Result<Value<'v>> {
@@ -147,7 +145,8 @@ fn anon_target_methods(builder: &mut MethodsBuilder) {
 
     /// Gets a specific `StarlarkPromiseArtifact` by name. Returns an error if the name was not found in the
     /// registered promise artifacts for the anon target.
-    fn artifact<'v>(
+    #[starlark(method)]
+    fn artifact(
         this: &StarlarkAnonTarget<'v>,
         name: &'v str,
         eval: &mut Evaluator<'v, '_, '_>,
@@ -172,7 +171,7 @@ fn anon_target_methods(builder: &mut MethodsBuilder) {
 
     /// Returns the promise that maps to the result of the anon rule.
     #[starlark(attribute)]
-    fn promise<'v>(
+    fn promise(
         this: &StarlarkAnonTarget<'v>,
     ) -> starlark::Result<ValueTyped<'v, StarlarkPromise<'v>>> {
         Ok(this.promise)
@@ -200,18 +199,12 @@ impl Display for StarlarkAnonTargets<'_> {
     }
 }
 
-#[starlark_value(type = "AnonTargets", no_freeze, methods = anon_targets_methods)]
-impl<'v> StarlarkValue<'v> for StarlarkAnonTargets<'v> {}
-
 /// Accessors to the all the anon targets created, as well as the joined promise of these targets.
-#[starlark_module]
-fn anon_targets_methods(builder: &mut MethodsBuilder) {
+#[starlark_value(type = "AnonTargets", no_freeze)]
+impl<'v> StarlarkValue<'v> for StarlarkAnonTargets<'v> {
     /// Returns a list of `StarlarkAnonTarget`s.
     #[starlark(attribute)]
-    fn anon_targets<'v>(
-        this: &StarlarkAnonTargets<'v>,
-        heap: Heap<'v>,
-    ) -> starlark::Result<Value<'v>> {
+    fn anon_targets(this: &StarlarkAnonTargets<'v>, heap: Heap<'v>) -> starlark::Result<Value<'v>> {
         Ok(heap
             .alloc(AllocList(
                 this.anon_targets
@@ -223,7 +216,7 @@ fn anon_targets_methods(builder: &mut MethodsBuilder) {
 
     /// Returns the promise that maps to the result of the joined anon rules.
     #[starlark(attribute)]
-    fn promise<'v>(
+    fn promise(
         this: &StarlarkAnonTargets<'v>,
     ) -> starlark::Result<ValueTyped<'v, StarlarkPromise<'v>>> {
         Ok(this.promise)
@@ -250,13 +243,14 @@ fn promise_artifact<'v>(
     }
 }
 
-#[starlark_module]
-fn analysis_actions_methods_anon_target(builder: &mut MethodsBuilder) {
+#[starlark_methods]
+static ANON_TARGET_METHODS: MemberTable<AnalysisActions> = {
     /// An anonymous target is defined by the hash of its attributes, rather than its name.
     /// During analysis, rules can define and access the providers of anonymous targets before producing their own providers.
     /// Two distinct rules might ask for the same anonymous target, sharing the work it performs.
     ///
     /// For more details see https://buck2.build/docs/rule_authors/anon_targets/
+    #[starlark(method)]
     fn anon_target<'v>(
         this: &AnalysisActions<'v>,
         // TODO(nga): this should be either positional or named, not both.
@@ -291,6 +285,7 @@ fn analysis_actions_methods_anon_target(builder: &mut MethodsBuilder) {
     }
 
     /// Generate a series of anonymous targets.
+    #[starlark(method)]
     fn anon_targets<'v>(
         this: &AnalysisActions<'v>,
         // TODO(nga): this should be either positional or named, not both.
@@ -364,6 +359,7 @@ fn analysis_actions_methods_anon_target(builder: &mut MethodsBuilder) {
     ///
     /// TODO - we would prefer the API to be `ctx.actions.anon_target(xxx).artifact("foo", short_path=yyy)`, but
     /// we cannot support this until we can get access to the `AnalysisContext` without passing it into this method.
+    #[starlark(method)]
     fn assert_short_path<'v>(
         this: &AnalysisActions<'v>,
         // TODO(nga): this should be either positional or named, not both.
@@ -389,6 +385,7 @@ fn analysis_actions_methods_anon_target(builder: &mut MethodsBuilder) {
         ))
     }
 
+    #[starlark(method)]
     fn assert_has_content_based_path<'v>(
         this: &AnalysisActions<'v>,
         artifact: StarlarkArtifactView<'v>,
@@ -410,11 +407,11 @@ fn analysis_actions_methods_anon_target(builder: &mut MethodsBuilder) {
             ),
         ))
     }
-}
+};
 
 pub(crate) fn init_analysis_actions_methods_anon_target() {
     // SAFETY: Late bindings are set as the program starts, before anything is evaluated.
     unsafe {
-        ANALYSIS_ACTIONS_MEMBERS.extend(&ANALYSIS_ACTIONS_METHODS_ANON_TARGET_MEMBERS);
+        ANALYSIS_ACTIONS_MEMBERS.extend(&ANON_TARGET_METHODS);
     }
 }

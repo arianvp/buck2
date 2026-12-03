@@ -35,8 +35,6 @@ use futures::FutureExt;
 use starlark::any::ProvidesStaticType;
 use starlark::environment::GlobalsBuilder;
 use starlark::environment::LateMemberTable;
-use starlark::environment::MemberTableRef;
-use starlark::environment::MethodsBuilder;
 use starlark::values::Heap;
 use starlark::values::NoSerialize;
 use starlark::values::StarlarkTypeExpr;
@@ -77,13 +75,6 @@ pub struct PromisesRun {
     /// The anon targets those promises requested, deduplicated, in first-request
     /// order; empty when recording is off.
     pub requested_anon_targets: Vec<BaseDeferredKey>,
-}
-
-impl PromisesRun {
-    /// Whether at least one promise batch was resolved.
-    pub fn resolved_any(&self) -> bool {
-        self.split_instants.is_some()
-    }
 }
 
 impl<'v> AnalysisActions<'v> {
@@ -183,13 +174,17 @@ impl<'v> AnalysisActions<'v> {
 }
 
 /// The methods of `ctx.actions`. They are declared in crates that depend on this one; each adds
-/// its modules when it sets its late bindings.
-pub static ANALYSIS_ACTIONS_MEMBERS: LateMemberTable<128> = LateMemberTable::new();
+/// its tables when it sets its late bindings.
+pub static ANALYSIS_ACTIONS_MEMBERS: LateMemberTable<AnalysisActions, 128> = LateMemberTable::new();
 
-#[starlark_value(type = "AnalysisActions", no_freeze)]
-impl<'v> StarlarkValue<'v> for AnalysisActions<'v> {
-    const MEMBERS: Option<MemberTableRef> = Some(ANALYSIS_ACTIONS_MEMBERS.table());
-}
+/// Functions to allow users to interact with the Actions registry. Accessed via
+/// `ctx.actions.<function>`.
+///
+/// Actions take inputs and produce outputs, mostly using the `artifact` type. Most output filenames
+/// can either be artifacts created with `declare_output` or strings that are implicitly converted
+/// to output artifacts.
+#[starlark_value(type = "AnalysisActions", no_freeze, methods = ANALYSIS_ACTIONS_MEMBERS)]
+impl<'v> StarlarkValue<'v> for AnalysisActions<'v> {}
 
 #[derive(ProvidesStaticType, Debug, Trace, NoSerialize, Allocative)]
 pub struct AnalysisContext<'v> {
@@ -271,9 +266,6 @@ impl<'v> AnalysisContext<'v> {
     }
 }
 
-#[starlark_value(type = "AnalysisContext", no_freeze, methods = analysis_context_methods)]
-impl<'v> StarlarkValue<'v> for AnalysisContext<'v> {}
-
 /// The type used for defining rules, usually bound as `ctx`.
 /// Usually the sole argument to the `impl` argument of the `rule` function.
 ///
@@ -282,13 +274,13 @@ impl<'v> StarlarkValue<'v> for AnalysisContext<'v> {}
 ///     return [DefaultInfo()]
 /// my_rule = rule(impl = _impl_my_rule, attrs = {})
 /// ```
-#[starlark_module]
-fn analysis_context_methods(builder: &mut MethodsBuilder) {
+#[starlark_value(type = "AnalysisContext", no_freeze)]
+impl<'v> StarlarkValue<'v> for AnalysisContext<'v> {
     /// Returns the attributes of the target as a Starlark struct with a field for each attribute, which varies per rule.
     /// As an example, given a rule with the `attrs` argument of `{"foo": attrs.string()}`, this field will be
     /// a `struct` containing a field `foo` of type string.
     #[starlark(attribute)]
-    fn attrs<'v>(this: &'v AnalysisContext<'v>) -> starlark::Result<ValueOf<'v, Struct<'v>>> {
+    fn attrs(this: &'v AnalysisContext<'v>) -> starlark::Result<ValueOf<'v, Struct<'v>>> {
         Ok(this.attrs.ok_or_else(|| {
             internal_error!("`attrs` is not available for `dynamic_output` or BXL")
         })?)
@@ -297,7 +289,7 @@ fn analysis_context_methods(builder: &mut MethodsBuilder) {
     /// Returns an `actions` value containing functions to define actual actions that are run.
     /// See the `actions` type for the operations that are available.
     #[starlark(attribute)]
-    fn actions<'v>(
+    fn actions(
         this: &'v AnalysisContext<'v>,
     ) -> starlark::Result<ValueTyped<'v, AnalysisActions<'v>>> {
         Ok(this.actions)
@@ -306,7 +298,7 @@ fn analysis_context_methods(builder: &mut MethodsBuilder) {
     /// Returns a `label` representing the target, or `None` if being invoked from a
     /// `dynamic_output` in Bxl.
     #[starlark(attribute)]
-    fn label<'v>(
+    fn label(
         this: &'v AnalysisContext<'v>,
     ) -> starlark::Result<NoneOr<ValueTyped<'v, StarlarkConfiguredProvidersLabel>>> {
         Ok(NoneOr::from_option(this.label))
@@ -316,7 +308,7 @@ fn analysis_context_methods(builder: &mut MethodsBuilder) {
     /// deps of that kind. The rule must set an appropriate value on `uses_plugins` in its
     /// declaration.
     #[starlark(attribute)]
-    fn plugins<'v>(
+    fn plugins(
         this: &'v AnalysisContext<'v>,
     ) -> starlark::Result<ValueTyped<'v, AnalysisPlugins<'v>>> {
         Ok(this.plugins.ok_or_else(|| {

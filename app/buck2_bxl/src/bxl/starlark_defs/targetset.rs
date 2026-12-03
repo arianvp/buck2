@@ -27,34 +27,25 @@ use starlark::any::IsStaticType;
 use starlark::any::ProvidesStaticType;
 use starlark::docs::DocItem;
 use starlark::docs::DocType;
-use starlark::environment::MethodsBuilder;
 use starlark::pagable::StarlarkDeserialize;
 use starlark::pagable::StarlarkDeserializeContext;
 use starlark::pagable::StarlarkSerialize;
 use starlark::pagable::StarlarkSerializeContext;
-use starlark::starlark_module;
 use starlark::starlark_simple_value;
-use starlark::typing::HasTyVTable;
 use starlark::typing::Ty;
 use starlark::typing::TyStarlarkValue;
 use starlark::typing::TyUser;
 use starlark::typing::TyUserIndex;
 use starlark::typing::TyUserParams;
-use starlark::values::AllocFrozenRepresentation;
-use starlark::values::AllocRepresentation;
-use starlark::values::Allocator;
 use starlark::values::Freeze;
 use starlark::values::FreezeResult;
-use starlark::values::FrozenAllocator;
 use starlark::values::Heap;
 use starlark::values::NoSerialize;
 use starlark::values::StarlarkPagable;
 use starlark::values::StarlarkValue;
 use starlark::values::Value;
 use starlark::values::ValueError;
-use starlark::values::ValueTyped;
 use starlark::values::starlark_value;
-use starlark::values::typing::TypeCompiled;
 use starlark::values::typing::TypeInstanceId;
 
 use crate::bxl::starlark_defs::alloc_node::AllocNode;
@@ -92,14 +83,11 @@ impl TargetSetNode for ActionQueryNode {
 /// All node kinds share one generic `StarlarkValue` impl, and with it the `target_set` type
 /// name, so the node kind is carried by this `TyUser` instead. That gives each kind a distinct
 /// name in signatures and type errors, and types iterating and indexing as the node.
-fn new_target_set_ty<Node: NodeLike>() -> Ty
-where
-    StarlarkTargetSet<Node>: HasTyVTable,
-{
+fn new_target_set_ty<Node: NodeLike>() -> Ty {
     let node_ty = Node::starlark_ty();
     let name = format!("bxl.TargetSet[{node_ty}]");
     let id = TypeInstanceId::from_identity(Buck2TypeIdDomain::BxlTargetSet, &name.as_str());
-    Ty::custom(
+    Ty::user(
         TyUser::new(
             name,
             TyStarlarkValue::new::<StarlarkTargetSet<Node>>(),
@@ -129,18 +117,6 @@ impl<'fv, Node: NodeLike> StarlarkDeserialize<'fv> for StarlarkTargetSet<Node> {
     }
 }
 
-unsafe impl<N: QueryTarget + 'static> starlark::pagable::VtableRegistered for StarlarkTargetSet<N> {}
-
-starlark::register_simple_vtable_entry!(
-    StarlarkTargetSet<buck2_node::nodes::unconfigured::TargetNode>
-);
-starlark::register_simple_vtable_entry!(
-    StarlarkTargetSet<buck2_node::nodes::configured::ConfiguredTargetNode>
-);
-starlark::register_simple_vtable_entry!(
-    StarlarkTargetSet<buck2_build_api::actions::query::ActionQueryNode>
-);
-
 #[derive(Debug, Display, Clone, Pagable)]
 #[derive(NoSerialize, Allocative)] // TODO maybe this should be
 /// The StarlarkValue implementation for TargetSet to expose it to starlark.
@@ -166,35 +142,60 @@ impl<'v, Node: QueryTarget> Freeze<'v> for StarlarkTargetSet<Node> {
     }
 }
 
-// A type with type parameters gets no allocation impls from `#[starlark_value]`.
-impl<'v, Node: NodeLike> AllocRepresentation<'v> for StarlarkTargetSet<Node>
-where
-    Self: HasTyVTable,
-{
-    type Repr = Self;
-
-    fn alloc(self, allocator: Allocator<'v>) -> ValueTyped<'v, Self> {
-        allocator.alloc_simple(self)
-    }
-}
-
-impl<'fv, Node: NodeLike> AllocFrozenRepresentation<'fv> for StarlarkTargetSet<Node>
-where
-    Self: HasTyVTable,
-{
-    type Repr = Self;
-
-    fn alloc_frozen(self, allocator: FrozenAllocator<'fv>) -> ValueTyped<'fv, Self> {
-        allocator.alloc_simple(self)
-    }
-}
-
-#[starlark_value(type = "target_set", methods = starlark_target_set_methods)]
-impl<'v, Node: NodeLike> StarlarkValue<'v> for StarlarkTargetSet<Node>
-where
-    Self: HasTyVTable,
-{
-    fn get_type_starlark_repr() -> Ty {
+/// A set-like object for managing buck2 target nodes.
+///
+/// It can be obtained from several functions in [`bxl.Context`](../Context) and
+/// [`bxl.UqueryContext`](../UqueryContext)/[`bxl.CqueryContext`](../CqueryContext)/[`bxl.AqueryContext`](../AqueryContext),
+/// among other places.
+///
+/// The node kind is part of the type, written `bxl.TargetSet[<node type>]`:
+/// * `bxl.TargetSet[bxl.ConfiguredTargetNode]`, also available as [`bxl.ConfiguredTargetSet`](../ConfiguredTargetSet), contains [`ConfiguredTargetNode`](../ConfiguredTargetNode)s
+/// * `bxl.TargetSet[bxl.UnconfiguredTargetNode]`, also available as [`bxl.UnconfiguredTargetSet`](../UnconfiguredTargetSet), contains [`UnconfiguredTargetNode`](../UnconfiguredTargetNode)s
+/// * `bxl.TargetSet[bxl.ActionQueryNode]` contains [`ActionQueryNode`](../ActionQueryNode)s
+///
+/// `bxl.TargetSet` on its own matches a target set of any kind. `type()` returns `"target_set"` for all of them.
+///
+/// It provides common set operations for target nodes.
+/// It supports iteration, indexing, addition (union), subtraction (difference), equality comparison, and intersection operations.
+///
+/// Operations:
+/// * `+`  : Union of two TargetSets
+/// * `-`  : Difference between two TargetSets
+/// * `==` : Equality comparison
+/// * `&` : Intersection of two TargetSets
+/// * `[]` : Index access
+/// * `len()`: Number of targets in set
+/// * `iter()`: Iteration over targets
+/// * constructor: [`bxl.ctarget_set()`](../#ctarget_set) for `ConfiguredTargetSet` and [`bxl.utarget_set()`](../#utarget_set) for `UnconfiguredTargetSet`
+///
+/// Example:
+/// ```python
+/// # Combine sets
+/// all_targets = targets1 + targets2  # Union
+///
+/// # Remove targets
+/// remaining = targets1 - targets2    # Difference
+///
+/// # Check if sets are equal
+/// if targets1 == targets2:
+///     print("Sets contain same targets")
+///
+/// # Iterate through targets
+/// for target in targets1:
+///    print(target)
+///
+///  # Get target by index
+/// first_target = targets1[0]
+///
+/// # Get number of targets
+/// count = len(targets1)
+///
+/// # Intersection of sets
+/// common = targets1 & targets2
+/// ```
+#[starlark_value(type = "target_set", alloc = simple)]
+impl<'v, Node: NodeLike> StarlarkValue<'v> for StarlarkTargetSet<Node> {
+    fn starlark_type_repr() -> Ty {
         Node::target_set_ty()
     }
 
@@ -216,7 +217,7 @@ where
     }
 
     // The operators take a set of the same node kind and give one. The typechecker reads that
-    // off `Self`, whose type is the kind's `TyUser` (`get_type_starlark_repr` above).
+    // off `Self`, whose type is the kind's `TyUser` (`starlark_type_repr` above).
     fn add(this: &Self, other: &Self) -> Self {
         Self(this.0.union(&other.0))
     }
@@ -235,11 +236,6 @@ where
         Ok(Self(intersect))
     }
 }
-
-// Register each concrete type of TargetSet for HasTyVTable
-starlark::register_ty_starlark_value!(StarlarkTargetSet<TargetNode>);
-starlark::register_ty_starlark_value!(StarlarkTargetSet<ConfiguredTargetNode>);
-starlark::register_ty_starlark_value!(StarlarkTargetSet<ActionQueryNode>);
 
 impl<Node: QueryTarget> From<TargetSet<Node>> for StarlarkTargetSet<Node> {
     fn from(v: TargetSet<Node>) -> Self {
@@ -310,8 +306,7 @@ impl<'v> StarlarkValue<'v> for StarlarkTargetSetType {
     }
 
     fn at(_this: &Self, index: Value<'v>, heap: Heap<'v>) -> starlark::Result<Value<'v>> {
-        let node_ty = TypeCompiled::new(index, heap)?;
-        let node_ty = node_ty.as_ty();
+        let node_ty = &Ty::denoted_by(index)?;
         if *node_ty == TargetNode::starlark_ty() {
             Ok(heap.alloc(UNCONFIGURED_TARGET_SET_TYPE).to_value())
         } else if *node_ty == ConfiguredTargetNode::starlark_ty() {
@@ -335,60 +330,6 @@ impl<'v> StarlarkValue<'v> for StarlarkTargetSetType {
         })
     }
 }
-
-/// A set-like object for managing buck2 target nodes.
-///
-/// It can be obtained from several functions in [`bxl.Context`](../Context) and
-/// [`bxl.UqueryContext`](../UqueryContext)/[`bxl.CqueryContext`](../CqueryContext)/[`bxl.AqueryContext`](../AqueryContext),
-/// among other places.
-///
-/// The node kind is part of the type, written `bxl.TargetSet[<node type>]`:
-/// * `bxl.TargetSet[bxl.ConfiguredTargetNode]`, also available as [`bxl.ConfiguredTargetSet`](../ConfiguredTargetSet), contains [`ConfiguredTargetNode`](../ConfiguredTargetNode)s
-/// * `bxl.TargetSet[bxl.UnconfiguredTargetNode]`, also available as [`bxl.UnconfiguredTargetSet`](../UnconfiguredTargetSet), contains [`UnconfiguredTargetNode`](../UnconfiguredTargetNode)s
-/// * `bxl.TargetSet[bxl.ActionQueryNode]` contains [`ActionQueryNode`](../ActionQueryNode)s
-///
-/// `bxl.TargetSet` on its own matches a target set of any kind. `type()` returns `"target_set"` for all of them.
-///
-/// It provides common set operations for target nodes.
-/// It supports iteration, indexing, addition (union), subtraction (difference), equality comparison, and intersection operations.
-///
-/// Operations:
-/// * `+`  : Union of two TargetSets
-/// * `-`  : Difference between two TargetSets
-/// * `==` : Equality comparison
-/// * `&` : Intersection of two TargetSets
-/// * `[]` : Index access
-/// * `len()`: Number of targets in set
-/// * `iter()`: Iteration over targets
-/// * constructor: [`bxl.ctarget_set()`](../#ctarget_set) for `ConfiguredTargetSet` and [`bxl.utarget_set()`](../#utarget_set) for `UnconfiguredTargetSet`
-///
-/// Example:
-/// ```python
-/// # Combine sets
-/// all_targets = targets1 + targets2  # Union
-///
-/// # Remove targets
-/// remaining = targets1 - targets2    # Difference
-///
-/// # Check if sets are equal
-/// if targets1 == targets2:
-///     print("Sets contain same targets")
-///
-/// # Iterate through targets
-/// for target in targets1:
-///    print(target)
-///
-///  # Get target by index
-/// first_target = targets1[0]
-///
-/// # Get number of targets
-/// count = len(targets1)
-///
-/// # Intersection of sets
-/// common = targets1 & targets2
-/// ```
-#[starlark_module]
-fn starlark_target_set_methods(builder: &mut MethodsBuilder) {}
 
 starlark::__starlark_pagable_only! {
     #[cfg(test)]

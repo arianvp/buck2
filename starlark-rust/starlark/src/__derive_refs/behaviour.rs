@@ -38,7 +38,6 @@ use crate::values::UnpackValue;
 use crate::values::UnpackValueErrorInfallible;
 use crate::values::Value;
 use crate::values::ValueError;
-use crate::values::ValueOf;
 use crate::values::expected_type_error;
 use crate::values::unpack_then;
 
@@ -109,7 +108,7 @@ where
     X: UnpackValue<'v, Type = T>,
     X::Error: UnpackValueErrorInfallible,
 {
-    match X::unpack(ValueOf::new_unchecked(this.into()), this) {
+    match X::unpack(this.into(), this) {
         Ok(x) => x,
         Err(e) => X::Error::into_infallible(e),
     }
@@ -367,7 +366,7 @@ where
 /// type `O` converts from.
 #[cold]
 pub fn operand_type_error<'v, O: UnpackValue<'v>>(value: Value<'v>) -> crate::Error {
-    expected_type_error(value, O::Type::starlark_type_repr)
+    expected_type_error(value, O::Type::mismatch)
 }
 
 /// [`StarlarkType::length`] from a body that cannot fail.

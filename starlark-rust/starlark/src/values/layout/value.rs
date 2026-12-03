@@ -46,6 +46,7 @@ use crate::eval::Evaluator;
 use crate::eval::ParametersSpec;
 use crate::eval::compiler::def::Def;
 use crate::eval::runtime::arguments::ArgumentsFull;
+use crate::eval::runtime::cheap_call_stack::FrameFunction;
 use crate::eval::runtime::frame_span::FrameSpan;
 use crate::pagable::starlark_deserialize::StarlarkDeserialize;
 use crate::pagable::starlark_deserialize::StarlarkDeserializeContext;
@@ -667,7 +668,9 @@ impl<'v> Value<'v> {
         args: &Arguments<'v, '_>,
         eval: &mut Evaluator<'v, '_, '_>,
     ) -> crate::Result<Value<'v>> {
-        eval.with_call_stack(self, location, |eval| self.get_ref().invoke(args, eval))
+        eval.with_call_stack(FrameFunction::Value(self), location, |eval| {
+            self.get_ref().invoke(args, eval)
+        })
     }
 
     /// Callable parameters if known.
@@ -795,11 +798,6 @@ impl<'v> Value<'v> {
     #[inline]
     pub(crate) fn starlark_type_id(self) -> StarlarkTypeId {
         self.vtable().starlark_type_id
-    }
-
-    /// The literal string that a user would need to use this in type annotations.
-    pub(crate) fn get_type_starlark_repr(self) -> Ty {
-        self.vtable().type_starlark_repr()
     }
 
     /// Add two [`Value`]s together. Will first try using [`add`](crate::values::StarlarkType::add),
@@ -1103,8 +1101,9 @@ impl<'v> Value<'v> {
         result
     }
 
+    /// The `repr` of the value for an error message, with the middle of a long one left out.
     #[cold]
-    fn display_for_type_error(self) -> impl Display + 'v {
+    pub(crate) fn repr_for_type_error(self) -> String {
         fn split_at_safe(s: &str, index: usize) -> (&str, &str) {
             for index in index..s.len() {
                 if s.is_char_boundary(index) {
@@ -1114,31 +1113,41 @@ impl<'v> Value<'v> {
             (s, "")
         }
 
+        let mut repr = self.to_repr();
+
+        let max_len = 60usize;
+
+        if repr.len() > max_len && repr.chars().count() > max_len {
+            let truncated = "<<...>>";
+
+            // 1/3 from back, 2/3 from front, because front is usually more interesting.
+            let take_from_back = max_len.saturating_sub(truncated.len()) / 3;
+            let take_from_front = take_from_back * 2;
+
+            // Resulting repr is approximately `max_len` long.
+            repr = format!(
+                "{}{}{}",
+                split_at_safe(&repr, take_from_front).0,
+                truncated,
+                split_at_safe(&repr, repr.len().saturating_sub(take_from_back)).1
+            );
+        }
+
+        repr
+    }
+
+    #[cold]
+    fn display_for_type_error(self) -> impl Display + 'v {
         struct DisplayWithTypeImpl<'v>(Value<'v>);
 
         impl<'v> Display for DisplayWithTypeImpl<'v> {
             fn fmt(&self, f: &mut fmt::Formatter) -> fmt::Result {
-                let mut repr = self.0.to_repr();
-
-                let max_len = 60usize;
-
-                if repr.len() > max_len && repr.chars().count() > max_len {
-                    let truncated = "<<...>>";
-
-                    // 1/3 from back, 2/3 from front, because front is usually more interesting.
-                    let take_from_back = max_len.saturating_sub(truncated.len()) / 3;
-                    let take_from_front = take_from_back * 2;
-
-                    // Resulting repr is approximately `max_len` long.
-                    repr = format!(
-                        "{}{}{}",
-                        split_at_safe(&repr, take_from_front).0,
-                        truncated,
-                        split_at_safe(&repr, repr.len().saturating_sub(take_from_back)).1
-                    );
-                }
-
-                write!(f, "{} (repr: {})", self.0.get_type(), repr)
+                write!(
+                    f,
+                    "{} (repr: {})",
+                    self.0.get_type(),
+                    self.0.repr_for_type_error()
+                )
             }
         }
 

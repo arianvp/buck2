@@ -19,6 +19,7 @@ package com.facebook
 
 import java.io.File
 import java.util.jar.JarFile
+import kotlin.metadata.jvm.KotlinClassMetadata
 import org.jetbrains.kotlin.backend.common.extensions.IrGenerationExtension
 import org.jetbrains.kotlin.cli.common.messages.CompilerMessageLocation
 import org.jetbrains.kotlin.cli.common.messages.CompilerMessageSeverity
@@ -83,6 +84,7 @@ import org.jetbrains.kotlin.psi.KtFile
 import org.jetbrains.org.objectweb.asm.AnnotationVisitor
 import org.jetbrains.org.objectweb.asm.ClassReader
 import org.jetbrains.org.objectweb.asm.ClassVisitor
+import org.jetbrains.org.objectweb.asm.ClassWriter
 import org.jetbrains.org.objectweb.asm.ConstantDynamic
 import org.jetbrains.org.objectweb.asm.FieldVisitor
 import org.jetbrains.org.objectweb.asm.Handle
@@ -142,12 +144,18 @@ internal class FirMetadataSanitizerStage(private val repairLog: AbiGenRepairLog)
    * 1. Strip ALL annotations that have error expressions in their arguments.
    * 2. Fix property initializers containing error expressions (clear them).
    */
-  fun cleanupFirTree(firResult: FirResultCompat) {
+  fun cleanupFirTree(firResult: FirResultCompat, skip: (FirFile) -> Boolean = { false }) {
     for (output in firResult.outputs) {
       for (firFile in output.fir) {
-        firFile.accept(FirSanitizingVisitor())
+        if (skip(firFile)) continue
+        sanitize(firFile)
       }
     }
+  }
+
+  /** The [cleanupFirTree] cleanup of one file. */
+  fun sanitize(firFile: FirFile) {
+    firFile.accept(FirSanitizingVisitor())
   }
 
   /**
@@ -1319,6 +1327,9 @@ internal class IrSanitizerStage(
  * Bytecode sanitization stage.
  *
  * ASM-based post-processing of generated .class files:
+ * - Remove the method that replays the `$WhenMappings` order of a class (see [InlineBodyStage])
+ * - Remove the placeholders that take the numbers of earlier same-named bodies (see
+ *   [InlineBodyStage]), with the local functions lifted out of them
  * - Strip @Throws annotations from RuntimeInvisibleAnnotations
  * - Strip private declarations from @Metadata annotation
  * - Strip line numbers from method bodies that consumers do not inline
@@ -1327,21 +1338,49 @@ internal class IrSanitizerStage(
 internal class BytecodeSanitizerStage(preserveDeclarationOrder: Boolean = true) : AbiGenStage {
   override val name = "BytecodeSanitizer"
 
+  private val donorStubber = NumberingDonorStubber()
+
   private val transformers = listOfNotNull(
+      WhenMappingsOrderMethodRemover(),
+      NumberingPlaceholderRemover(),
       ThrowsAnnotationStripper(),
       PrivateMetadataStripper(),
       SuspendInlineDispatchStubber(),
       StubLineNumberStripper(),
+      donorStubber,
       JvmAbiGenMemberSorter().takeUnless { preserveDeclarationOrder },
   )
+
+  /**
+   * Donor methods InlineBodyStage lowered real for their numbering side effect, stubbed here once
+   * codegen ran. Assigned before [transform]; empty by default, which changes nothing.
+   */
+  var numberingDonors: Set<DonorMethod> = emptySet()
+    set(value) {
+      field = value
+      donorStubber.donors = value
+    }
+
+  /** Recorded donors no class file matched: their real bodies would ship silently. */
+  fun unmatchedDonors(): Set<DonorMethod> = donorStubber.unmatched()
 
   /** Transform class bytecode in-memory, applying all sanitization transformers. */
   fun transform(bytes: ByteArray): ByteArray {
     var result = bytes
+    // The Kotlin metadata of `result` once PrivateMetadataStripper has read it, until another
+    // transformer rewrites the class. StubLineNumberStripper reads it then instead of parsing it
+    // again.
+    var metadata: KotlinClassMetadata? = null
     for (transformer in transformers) {
-      val transformed = transformer.transform(result)
+      val transformed =
+          when (transformer) {
+            is PrivateMetadataStripper -> transformer.transform(result) { metadata = it }
+            is StubLineNumberStripper -> transformer.transform(result, metadata)
+            else -> transformer.transform(result)
+          }
       if (transformed != null) {
         result = transformed
+        if (transformer !is PrivateMetadataStripper) metadata = null
       }
     }
     return result
@@ -1372,6 +1411,10 @@ internal class BytecodeSanitizerStage(preserveDeclarationOrder: Boolean = true) 
 internal data class AbiValidationInputs(
     val outputFiles: List<AbiValidationOutputFile>,
     val classpathRoots: List<File>,
+    /** Classes that a dependency provides though its stand-in sources were compiled here. */
+    val providedClassNames: Set<String> = emptySet(),
+    /** The source files whose declarations are not checked: the stand-in sources. */
+    val skippedSourcePaths: Set<String> = emptySet(),
 )
 
 internal class AbiValidationOutputFile(
@@ -1387,6 +1430,24 @@ private data class EmittedTypeReference(
 )
 
 private const val NON_EXISTENT_CLASS_INTERNAL_NAME = "error/NonExistentClass"
+
+/**
+ * An empty public class `error.NonExistentClass`, for a draft ABI whose signatures name it: javac
+ * and kotlinc reject a call whose signature names a class missing from the classpath.
+ */
+internal fun nonExistentClassPlaceholder(): AbiValidationOutputFile {
+  val writer = ClassWriter(0)
+  writer.visit(
+      Opcodes.V1_8,
+      Opcodes.ACC_PUBLIC or Opcodes.ACC_SUPER,
+      NON_EXISTENT_CLASS_INTERNAL_NAME,
+      null,
+      "java/lang/Object",
+      null,
+  )
+  writer.visitEnd()
+  return AbiValidationOutputFile("$NON_EXISTENT_CLASS_INTERNAL_NAME.class", writer.toByteArray())
+}
 
 /**
  * Validation stage.
@@ -1428,7 +1489,14 @@ internal class ValidationStage(private val repairLog: AbiGenRepairLog) : AbiGenS
       inputs: AbiValidationInputs,
       keptBodyStubCheck: Boolean = true,
       uncomputedApplierSeverity: String? = null,
+      draft: Boolean = false,
   ) {
+    // A draft ABI only has to serve signature resolution for consumers whose own ABI is checked
+    // again: the findings about types and constants a missing dependency would provide are
+    // warnings there.
+    fun missingDependency(severity: CompilerMessageSeverity): CompilerMessageSeverity =
+        if (draft && severity == CompilerMessageSeverity.ERROR) CompilerMessageSeverity.WARNING
+        else severity
     for (output in inputs.outputFiles) {
       if (!output.relativePath.endsWith(".class")) continue
       for (problem in enumConsumerMetadataProblems(output.bytes)) {
@@ -1455,7 +1523,7 @@ internal class ValidationStage(private val repairLog: AbiGenRepairLog) : AbiGenS
     for (reference in emittedTypeReferences) {
       if (reference.internalName != NON_EXISTENT_CLASS_INTERNAL_NAME) continue
       messageCollector.report(
-          CompilerMessageSeverity.ERROR,
+          missingDependency(CompilerMessageSeverity.ERROR),
           "Kosabi ABI validation: `${reference.owner}` emits `${reference.site}` referencing " +
               "literal `$NON_EXISTENT_CLASS_INTERNAL_NAME`. The final ABI bytecode contains an " +
               "unresolved type and no consumer can link against it. " +
@@ -1472,9 +1540,10 @@ internal class ValidationStage(private val repairLog: AbiGenRepairLog) : AbiGenS
     // from the target that published it.
     // As for Assertion 2, warn mode reports this as a warning, which `-Werror` still makes fatal.
     // The switch is buckconfig `kotlin.kosabi_kept_body_stub_check` (default on).
-    val keptBodySeverity =
+    val keptBodySeverity = missingDependency(
         if (policy == AbiRepairPolicy.WARN) CompilerMessageSeverity.WARNING
-        else CompilerMessageSeverity.ERROR
+        else CompilerMessageSeverity.ERROR,
+    )
     val keptBodyReferences =
         if (keptBodyStubCheck) {
           findKeptInlineBodyStubReferences(inputs, messageCollector, keptBodySeverity)
@@ -1523,8 +1592,10 @@ internal class ValidationStage(private val repairLog: AbiGenRepairLog) : AbiGenS
           // Escape hatch: warn mode downgrades this to a warning (buckconfig
           // `kotlin.kosabi_abi_validation_mode` or per-target `abiValidationMode=warn`).
           // Every other mode fails loud: a valueless public const is never a correct ABI.
-          if (policy == AbiRepairPolicy.WARN) CompilerMessageSeverity.WARNING
-          else CompilerMessageSeverity.ERROR,
+          missingDependency(
+              if (policy == AbiRepairPolicy.WARN) CompilerMessageSeverity.WARNING
+              else CompilerMessageSeverity.ERROR,
+          ),
           "Kosabi ABI validation: `${cleared.owner}` is a const val whose initializer could not " +
               "be resolved ($symbolText) and was discarded. It will be emitted without a " +
               "ConstantValue attribute, so consumers that constant-fold it fail during their own " +
@@ -1552,8 +1623,10 @@ internal class ValidationStage(private val repairLog: AbiGenRepairLog) : AbiGenS
       if (replaced.owner.replace('/', '.') in clearedConsts) continue
       val position = replaced.position
       messageCollector.report(
-          if (policy == AbiRepairPolicy.WARN) CompilerMessageSeverity.WARNING
-          else CompilerMessageSeverity.ERROR,
+          missingDependency(
+              if (policy == AbiRepairPolicy.WARN) CompilerMessageSeverity.WARNING
+              else CompilerMessageSeverity.ERROR,
+          ),
           "Kosabi ABI validation: `${replaced.owner}` is a const val whose initializer " +
               "source-only ABI generation could not evaluate: ${replaced.detail}. Its " +
               "ConstantValue attribute would not be the real constant, so consumers that " +
@@ -1573,10 +1646,13 @@ internal class ValidationStage(private val repairLog: AbiGenRepairLog) : AbiGenS
     // policy is set. INFO never fails a build under `-Werror`, and the KOSABI_ prefix keeps the
     // lines greppable. Each reference names the import it resolves through, so tooling can map it
     // to the target that provides it; the compiler has no view of the build graph, so no target
-    // is named or guessed here. Diagnostic builds opt into WARNING via
-    // `kosabi.uncomputed_applier_severity=warning`, which surfaces the lines in stderr.
+    // is named or guessed here. Diagnostic builds opt into ERROR via
+    // `kosabi.uncomputed_applier_severity=error`: lines emit only when an applier is
+    // uncomputed, so the diagnostic fails iff there is something to fix. WARNING does not
+    // surface lines through buck on a successful build and exists only for unit-test shape.
     val applierSeverity =
-        if (uncomputedApplierSeverity == "warning") CompilerMessageSeverity.WARNING
+        if (uncomputedApplierSeverity == "error") CompilerMessageSeverity.ERROR
+        else if (uncomputedApplierSeverity == "warning") CompilerMessageSeverity.WARNING
         else CompilerMessageSeverity.INFO
     for (entry in repairLog.uncomputedAppliers) {
       val refs =
@@ -1592,6 +1668,19 @@ internal class ValidationStage(private val repairLog: AbiGenRepairLog) : AbiGenS
               "reference to this target's `source_only_abi_deps`, or write the applier " +
               "explicitly.",
       )
+    }
+
+    // A repair that threw must fail the driver-only diagnostic: with policy OFF the Assertion-3
+    // reports below never run, so without this a diagnostic that swallowed an inference failure
+    // succeeds exactly like a clean target. Real builds keep today's silence (see Assertion 3).
+    if (policy == AbiRepairPolicy.OFF && uncomputedApplierSeverity == "error") {
+      for (failure in repairLog.failedRepairs) {
+        messageCollector.report(
+            CompilerMessageSeverity.ERROR,
+            "Kosabi ABI validation: repair of `${failure.owner}` failed and was previously " +
+                "swallowed: ${failure.detail}. The emitted ABI cannot be trusted.",
+        )
+      }
     }
 
     if (policy == AbiRepairPolicy.OFF) return
@@ -1628,11 +1717,14 @@ internal class ValidationStage(private val repairLog: AbiGenRepairLog) : AbiGenS
     }
 
     // Assertion 4: no supertype survived that the ABI jar will not contain a class file for.
-    // Nested private classes are kept in the ABI, so only a top-level private supertype dangles.
+    // Nested private classes are kept in the ABI, so only a top-level private supertype dangles,
+    // and only one that stripping removed from its file: a kept private class stays.
     // Unlike the checks above this one is verifiable from the module itself, so it is checked
     // directly rather than trusted.
+    val keptTopLevelClasses =
+        moduleFragment.files.flatMapTo(HashSet()) { it.declarations.filterIsInstance<IrClass>() }
     val leakedSupertypes = mutableListOf<String>()
-    moduleFragment.accept(
+    val visitor =
         object : IrElementVisitorVoidCompat() {
           override fun visitElement(element: IrElement) {
             element.acceptChildren(this, null)
@@ -1646,7 +1738,8 @@ internal class ValidationStage(private val repairLog: AbiGenRepairLog) : AbiGenS
               if (
                   superClass.parent !is IrClass &&
                       superClass.visibility ==
-                          org.jetbrains.kotlin.descriptors.DescriptorVisibilities.PRIVATE
+                          org.jetbrains.kotlin.descriptors.DescriptorVisibilities.PRIVATE &&
+                      superClass !in keptTopLevelClasses
               ) {
                 leakedSupertypes.add(
                     "${declaration.kotlinFqName.asString()} -> ${superClass.kotlinFqName.asString()}",
@@ -1655,9 +1748,10 @@ internal class ValidationStage(private val repairLog: AbiGenRepairLog) : AbiGenS
             }
             super.visitClass(declaration)
           }
-        },
-        null,
-    )
+        }
+    for (file in moduleFragment.files) {
+      if (file.fileEntry.name !in inputs.skippedSourcePaths) file.accept(visitor, null)
+    }
     for (leaked in leakedSupertypes) {
       messageCollector.report(
           severity,
@@ -1670,7 +1764,7 @@ internal class ValidationStage(private val repairLog: AbiGenRepairLog) : AbiGenS
     // `Lerror/NonExistentClass;` and no consumer can link against it.
     for (m in repairLog.errorTypedApiMembers) {
       messageCollector.report(
-          severity,
+          missingDependency(severity),
           "Kosabi ABI validation: `${m.owner}.${m.member}` has an unresolved ${m.where}, so its " +
               "descriptor was emitted with `error/NonExistentClass` and no consumer can link " +
               "against it. The referenced type is not on the source-only ABI classpath. Add the " +
@@ -1686,10 +1780,10 @@ internal class ValidationStage(private val repairLog: AbiGenRepairLog) : AbiGenS
             inputs,
             emittedTypeReferences,
             messageCollector,
-            severity,
+            missingDependency(severity),
         )) {
       messageCollector.report(
-          severity,
+          missingDependency(severity),
           "Kosabi ABI validation: `${leak.owner}` emits `${leak.site}` with stub-only type " +
               "`${leak.internalName.replace('/', '.')}`. Kosabi generated a stub for that class, " +
               "but neither this ABI jar nor any non-stub classpath root provides it. This usually " +
@@ -1745,8 +1839,14 @@ internal class ValidationStage(private val repairLog: AbiGenRepairLog) : AbiGenS
   ): Set<KeptBodyReference> {
     val (stubRoots, realRoots) = inputs.classpathRoots.partition { it.isStubClasspathRoot() }
     if (stubRoots.isEmpty()) return emptySet()
+    // A stub classpath that declares no class (chained mode) leaves no candidate: skip the scan of
+    // the emitted classes. Read quietly: a root that cannot be read is reported below, only if a
+    // kept body references a class missing from this ABI.
+    val quietStubDeclared = collectClassesFromClasspath(stubRoots, MessageCollector.NONE, severity)
+    if (quietStubDeclared?.isEmpty() == true) return emptySet()
     val classFiles = inputs.outputFiles.filter { it.relativePath.endsWith(".class") }
     val emitted = classFiles.mapTo(HashSet()) { classNameFromRelativePath(it.relativePath) }
+    emitted += inputs.providedClassNames
     val references =
         collectKeptInlineBodyClassReferences(classFiles).filterTo(linkedSetOf()) {
           it.className !in emitted
@@ -1754,7 +1854,8 @@ internal class ValidationStage(private val repairLog: AbiGenRepairLog) : AbiGenS
     if (references.isEmpty()) return emptySet()
     val checkName = "the kept inline body check"
     val stubDeclared =
-        collectClassesFromClasspath(stubRoots, messageCollector, severity, checkName)
+        quietStubDeclared
+            ?: collectClassesFromClasspath(stubRoots, messageCollector, severity, checkName)
             ?: return emptySet()
     val candidates = references.filterTo(linkedSetOf()) { it.className in stubDeclared }
     if (candidates.isEmpty()) return emptySet()
@@ -1868,7 +1969,7 @@ internal class ValidationStage(private val repairLog: AbiGenRepairLog) : AbiGenS
             .asSequence()
             .filter { it.relativePath.endsWith(".class") }
             .map { classNameFromRelativePath(it.relativePath) }
-            .toSet()
+            .toSet() + inputs.providedClassNames
 
     // Subtract the emitted classes first: a stub-declared class that this jar ships itself is never
     // a phantom, and that subtraction needs no classpath I/O. Only if candidates survive do we pay
@@ -1901,23 +2002,11 @@ internal class ValidationStage(private val repairLog: AbiGenRepairLog) : AbiGenS
    * not contain it cannot reference it - which lets the unconditional invariant skip the ASM walk
    * on every clean build.
    */
-  private fun mentionsLiteralErrorType(outputFiles: List<AbiValidationOutputFile>): Boolean {
+  fun mentionsLiteralErrorType(outputFiles: List<AbiValidationOutputFile>): Boolean {
     val needle = NON_EXISTENT_CLASS_INTERNAL_NAME.toByteArray(Charsets.US_ASCII)
     return outputFiles.any { outputFile ->
       outputFile.relativePath.endsWith(".class") && containsBytes(outputFile.bytes, needle)
     }
-  }
-
-  private fun containsBytes(haystack: ByteArray, needle: ByteArray): Boolean {
-    if (needle.isEmpty() || haystack.size < needle.size) return false
-    val last = haystack.size - needle.size
-    outer@ for (start in 0..last) {
-      for (offset in needle.indices) {
-        if (haystack[start + offset] != needle[offset]) continue@outer
-      }
-      return true
-    }
-    return false
   }
 
   private fun collectEmittedTypeReferences(

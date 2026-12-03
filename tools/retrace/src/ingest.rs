@@ -42,6 +42,7 @@ mod heap_size;
 mod normalized;
 mod profile;
 pub mod scan;
+pub mod store;
 pub mod testlog;
 
 use std::path::Path;
@@ -322,10 +323,14 @@ pub enum Source {
 }
 
 /// Recognize an argument that names a log rather than a trace file:
-/// a UUID, or an existing file with a known event-log extension.
+/// a UUID, a link with a UUID in it, or an existing file with a known
+/// event-log extension.
 pub fn classify_source(arg: &str) -> Option<Source> {
     if is_uuid(arg) {
         return Some(Source::TraceId(arg.to_owned()));
+    }
+    if let Some(id) = linked_id(arg) {
+        return Some(Source::TraceId(id.to_owned()));
     }
     let p = Path::new(arg);
     let name = p.file_name()?.to_str()?;
@@ -352,6 +357,17 @@ fn is_uuid(s: &str) -> bool {
         })
 }
 
+/// The Command ID in a link to a command, as copied from a page about it. Only a web address is
+/// searched: a file name can hold an ID too, and there it is part of the name of a file.
+fn linked_id(arg: &str) -> Option<&str> {
+    if !(arg.starts_with("https://") || arg.starts_with("http://")) {
+        return None;
+    }
+    (0..arg.len().saturating_sub(35))
+        .filter_map(|start| arg.get(start..start + 36))
+        .find(|candidate| is_uuid(candidate))
+}
+
 /// The emitted pair plus what to tell the user.
 #[derive(Debug)]
 pub struct IngestOutput {
@@ -363,6 +379,18 @@ pub struct IngestOutput {
     pub warnings: Vec<String>,
     pub outcome: crate::types::Outcome,
     pub dep_capture: crate::types::CaptureState,
+    /// The hold on the command, when the output is in the local cache. It is taken before the
+    /// conversion lets go of its own lock, so that nothing can remove the command between its
+    /// conversion and its use. Dropping it lets the command go.
+    pub viewing: Option<store::Viewing>,
+}
+
+/// `out` with the hold on its command, taken under the conversion's own lock. A removal needs
+/// that lock first, so it cannot come between the conversion, or the check that an earlier
+/// one can be reused, and the hold. The lock is asked for so that no caller can be without it.
+fn held(mut out: IngestOutput, _locked: &WriterLock) -> IngestOutput {
+    out.viewing = store::Viewing::of_trace(&out.trace_path);
+    out
 }
 
 /// Resolve the source, decode, and write `<trace_id>-trace.json` +
@@ -412,20 +440,23 @@ fn run_with_cache(
 ) -> anyhow::Result<IngestOutput> {
     check_cancel(cancel)?;
     sweep_abandoned_staging(out_dir);
-    let mut writer_lock = match source {
+    // A command named by its ID is locked before anything of it is read, and stays locked
+    // until this returns: the reuse of an earlier conversion below is under the lock too.
+    let early_lock = match source {
         Source::TraceId(id) => Some(WriterLock::acquire(out_dir, id, "ingest", cancel)?),
         _ => None,
     };
     if let Source::TraceId(id) = source {
         remove_orphaned_staging(out_dir, &id.to_ascii_lowercase());
     }
-    if reuse {
-        if let Source::TraceId(id) = source {
-            let cached = cache::lookup_id(id, out_dir, phases, cancel);
-            check_cancel(cancel)?;
-            if let Some(out) = cached.ok().flatten() {
-                return Ok(out);
-            }
+    if reuse
+        && let Source::TraceId(id) = source
+        && let Some(lock) = &early_lock
+    {
+        let cached = cache::lookup_id(id, out_dir, phases, cancel);
+        check_cancel(cancel)?;
+        if let Some(out) = cached.ok().flatten() {
+            return Ok(held(out, lock));
         }
     }
     let log = resolve(source, out_dir, from, cancel)?;
@@ -445,10 +476,10 @@ fn run_with_cache(
             "requested build {requested}, but the event log contains build {id}"
         );
     }
-    if writer_lock.is_none() {
-        writer_lock = Some(WriterLock::acquire(out_dir, &id, "ingest", cancel)?);
-    }
-    let _writer_lock = writer_lock;
+    let writer_lock = match early_lock {
+        Some(lock) => lock,
+        None => WriterLock::acquire(out_dir, &id, "ingest", cancel)?,
+    };
     // Re-read identities and receipts after acquiring the cross-process lock.
     let request = cache::Request::read_for_locked_run(&log, &id, cancel)?;
     remove_orphaned_staging(out_dir, &id);
@@ -464,7 +495,7 @@ fn run_with_cache(
             .map(|r| cache::lookup(r, out_dir, phases, cancel));
         check_cancel(cancel)?;
         let reason = match cached {
-            Some(Ok(Some(out))) => return Ok(out),
+            Some(Ok(Some(out))) => return Ok(held(out, &writer_lock)),
             Some(Err(error)) => format!("{error:#}"),
             _ => "source identity unavailable or no reusable receipt".to_owned(),
         };
@@ -595,6 +626,7 @@ fn run_with_cache(
         warnings,
         outcome: summary.outcome,
         dep_capture: summary.dep_capture,
+        viewing: None,
     };
     if cacheable {
         if let Some(request) = request.filter(|r| r.trace_id == trace_id) {
@@ -625,12 +657,11 @@ fn run_with_cache(
             format!("retrace: generated fresh artifacts (cache miss: {reason})"),
         );
     }
-    Ok(out)
+    Ok(held(out, &writer_lock))
 }
 
-/// Read only the Invocation frame, before the event stream is decoded. Both
-/// execution-store naming and the later cache fast path use this identity.
-fn trace_id(log: &EventLogPathBuf) -> anyhow::Result<String> {
+/// Read only the Invocation frame, before the event stream is decoded.
+fn invocation(log: &EventLogPathBuf) -> anyhow::Result<buck2_event_log::utils::Invocation> {
     tokio::runtime::Builder::new_current_thread()
         .enable_all()
         .build()?
@@ -639,8 +670,121 @@ fn trace_id(log: &EventLogPathBuf) -> anyhow::Result<String> {
                 .unpack_stream()
                 .await
                 .map_err(|e| anyhow::anyhow!("{e:#}"))?;
-            Ok(invocation.trace_id.to_string())
+            Ok(invocation)
         })
+}
+
+/// Both execution-store naming and the later cache fast path use this identity.
+fn trace_id(log: &EventLogPathBuf) -> anyhow::Result<String> {
+    Ok(invocation(log)?.trace_id.to_string())
+}
+
+/// How the command a log recorded was started, as the start of its log has it.
+#[derive(Clone, Debug)]
+pub struct Invoked {
+    /// The arguments as typed, without the program name: `build`, `//foo:bar`.
+    pub args: Vec<String>,
+    /// `args` as one line that can be pasted into a shell: an argument with a space is quoted.
+    pub command_line: String,
+    /// The directory the command was started in.
+    pub working_dir: String,
+    /// When the command was started. Logs from before buck2 recorded it have none.
+    pub started: Option<std::time::SystemTime>,
+    /// Who ran the command. Only the logs of a build of buck2 that records it have it.
+    pub user: Option<String>,
+}
+
+/// How many of a log's first records are read for the event that starts its command. buck2
+/// writes that event among the first few.
+const START_WITHIN: usize = 64;
+
+/// How `log`'s command was started. It comes from the invocation header and the log's first few
+/// records, so a large log costs no more than a small one.
+pub fn invoked(log: &Path) -> anyhow::Result<Invoked> {
+    use buck2_data::buck_event::Data;
+    use buck2_data::span_start_event::Data as Start;
+    use buck2_event_log::stream_value::StreamValue;
+    use futures::StreamExt as _;
+
+    let log = infer(log)?;
+    let (invocation, user) = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()?
+        .block_on(async {
+            let (invocation, records) = log
+                .unpack_stream()
+                .await
+                .map_err(|e| anyhow::anyhow!("{e:#}"))?;
+            let mut records = std::pin::pin!(records.take(START_WITHIN));
+            // A record that cannot be read ends the search: the header before it is still good.
+            while let Some(Ok(record)) = records.next().await {
+                let StreamValue::Event(event) = &record else {
+                    continue;
+                };
+                if let Some(Data::SpanStart(start)) = &event.data
+                    && let Some(Start::Command(command)) = &start.data
+                {
+                    // among what buck2 collects about the machine when a command starts
+                    let user = command.metadata.get("username").cloned();
+                    return anyhow::Ok((invocation, user.filter(|user| !user.is_empty())));
+                }
+            }
+            Ok((invocation, None))
+        })?;
+    Ok(Invoked {
+        command_line: invocation.display_args(),
+        args: invocation.command_line_args.into_iter().skip(1).collect(),
+        working_dir: invocation.working_dir,
+        started: invocation.start_time,
+        user,
+    })
+}
+
+/// A record of an event log, with only the part that says how the command ended. An event
+/// decoded as this is skipped, not unpacked, so reading a whole log this way costs little more
+/// than decompressing it.
+#[derive(Clone, prost::Message)]
+struct ResultRecord {
+    /// `CommandProgress.result`, by its field number.
+    #[prost(message, optional, tag = "2")]
+    result: Option<buck2_cli_proto::CommandResult>,
+}
+
+/// How the command `log` recorded ended, going by the result buck2 writes to the log when a
+/// command finishes. `Unknown` for a log with none, which is what a command that is still
+/// running, or was cut short, leaves.
+///
+/// Converting the log reads more than this does: with no result, it also takes the word of the
+/// event that ends the command.
+pub fn outcome(log: &Path, cancel: &AtomicBool) -> anyhow::Result<crate::types::Outcome> {
+    use buck2_event_log::stream_value::StreamValue;
+    use futures::StreamExt as _;
+    use prost::Message as _;
+
+    let log = infer(log)?;
+    let mut ending = profile::Collector::new(None, String::new());
+    tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()?
+        .block_on(async {
+            let (_invocation, mut records) = log
+                .unpack_protobuf_frames()
+                .await
+                .map_err(|e| anyhow::anyhow!("{e:#}"))?;
+            // A record that cannot be read ends the log here, as it does for the conversion:
+            // what came before it still counts.
+            while let Some(Ok(record)) = records.next().await {
+                anyhow::ensure!(!cancel.load(Ordering::Relaxed), "canceled");
+                let Ok(record) = ResultRecord::decode_length_delimited(record) else {
+                    break;
+                };
+                if let Some(result) = record.result {
+                    ending.result(&StreamValue::Result(Box::new(result)));
+                }
+            }
+            anyhow::Ok(())
+        })?;
+    Ok(crate::types::Outcome::from_recorded_result(ending.result_outcome()).unwrap_or_default())
 }
 
 fn resolve(
@@ -1026,6 +1170,145 @@ mod tests {
         std::fs::remove_dir_all(&d).ok();
         std::fs::create_dir_all(&d).unwrap();
         d
+    }
+
+    #[test]
+    fn a_logs_outcome_is_what_its_recorded_result_says() {
+        let dir = tmp("outcome");
+        let log = dir.join("finished_events.pb");
+        let started = testlog::Start {
+            args: &["buck2", "build", "fbcode//demo:lib"],
+            working_dir: "/repo",
+            at: std::time::UNIX_EPOCH + std::time::Duration::from_secs(1_757_000_000),
+            user: None,
+        };
+        let never = AtomicBool::new(false);
+        for (succeeded, expected) in [(true, Outcome::Success), (false, Outcome::Failed)] {
+            let end = testlog::End {
+                succeeded,
+                bytes: 64 << 10,
+            };
+            testlog::finished_log(&log, RUN_ID, &started, &end);
+            assert_eq!(outcome(&log, &never).unwrap(), expected);
+            let size = std::fs::metadata(&log).unwrap().len();
+            assert!(
+                (end.bytes - 4..=end.bytes).contains(&size),
+                "the log should be padded to the {} bytes asked for, not {size}",
+                end.bytes
+            );
+            assert_eq!(
+                invoked(&log).unwrap().args,
+                ["build", "fbcode//demo:lib"],
+                "the header of a finished log still reads"
+            );
+        }
+        assert!(
+            outcome(&log, &AtomicBool::new(true)).is_err(),
+            "a canceled read should stop at the first record"
+        );
+
+        testlog::invocation_only_log(&log, RUN_ID, &started);
+        assert_eq!(
+            outcome(&log, &never).unwrap(),
+            Outcome::Unknown,
+            "a log with no result does not say how its command ended"
+        );
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn the_quick_outcome_agrees_with_the_conversion() {
+        use testlog::CommandOnlyResult as R;
+        let never = AtomicBool::new(false);
+        for result in [
+            R::Success,
+            R::Error,
+            R::TestFailure,
+            R::Missing,
+            R::Unrecognized,
+            R::Truncated,
+        ] {
+            let dir = tmp("outcome-agrees");
+            let log = testlog::command_only_log(&dir, result, false);
+            let quick = outcome(&log, &never).unwrap();
+            let converted = run(&Source::Path(log), &dir, &dir, false).unwrap().outcome;
+            assert_eq!(quick, converted, "{result:?}");
+            std::fs::remove_dir_all(&dir).ok();
+        }
+    }
+
+    #[test]
+    fn a_result_record_reads_the_result_and_skips_an_event() {
+        use buck2_cli_proto::command_progress::Progress;
+        use prost::Message as _;
+        let decoded = |progress| {
+            let record = buck2_cli_proto::CommandProgress {
+                progress: Some(progress),
+            };
+            ResultRecord::decode(record.encode_to_vec().as_slice())
+                .expect("should decode")
+                .result
+        };
+        assert!(decoded(Progress::Result(Box::default())).is_some());
+        assert!(decoded(Progress::Event(Box::default())).is_none());
+        assert!(decoded(Progress::PartialResult(Box::default())).is_none());
+    }
+
+    #[test]
+    fn how_a_command_was_started_comes_from_the_start_of_its_log() {
+        let dir = tmp("command-line");
+        let log = dir.join("header_events.pb");
+        let at = std::time::UNIX_EPOCH + std::time::Duration::from_secs(1_757_000_000);
+        let start = testlog::Start {
+            args: &[
+                "/usr/local/bin/buck2",
+                "build",
+                "fbcode//demo:lib",
+                "--config",
+                "a.b=c d",
+            ],
+            working_dir: "/repo/fbcode",
+            at,
+            user: Some("someone"),
+        };
+        testlog::invocation_only_log(&log, RUN_ID, &start);
+        let started = invoked(&log).expect("should read the header");
+        assert_eq!(
+            started.user.as_deref(),
+            Some("someone"),
+            "the event that starts the command says who ran it"
+        );
+        testlog::invocation_only_log(
+            &log,
+            RUN_ID,
+            &testlog::Start {
+                user: None,
+                ..start
+            },
+        );
+        let started = invoked(&log).expect("should read the header");
+        assert_eq!(
+            started.user, None,
+            "a log with no such event does not say who ran its command"
+        );
+        assert_eq!(
+            started.args,
+            ["build", "fbcode//demo:lib", "--config", "a.b=c d"],
+            "the program name is not one of the arguments"
+        );
+        assert_eq!(
+            started.command_line, "build fbcode//demo:lib --config 'a.b=c d'",
+            "an argument with a space is quoted, so the line can be pasted into a shell"
+        );
+        assert_eq!(started.working_dir, "/repo/fbcode");
+        assert_eq!(started.started, Some(at));
+
+        std::fs::write(&log, b"").unwrap();
+        assert!(
+            invoked(&log).is_err(),
+            "an empty file has no header to read"
+        );
+        std::fs::remove_dir_all(&dir).ok();
     }
 
     #[test]
@@ -2809,6 +3092,18 @@ mod tests {
         ));
         assert!(classify_source("build-trace.json").is_none());
         assert!(classify_source("11111111-2222-3333-4444-55555555555z").is_none());
+        assert!(matches!(
+            classify_source(&format!("https://example.com/commands/{RUN_ID}?tab=timeline")),
+            Some(Source::TraceId(id)) if id == RUN_ID
+        ));
+        assert!(
+            classify_source("https://example.com/commands").is_none(),
+            "a link with no ID in it names nothing"
+        );
+        assert!(
+            classify_source(&format!("/tmp/{RUN_ID}-trace.json")).is_none(),
+            "an ID in a file name is part of the name"
+        );
     }
 
     /// The reader takes the presence of `args.cache` as the hit signal and

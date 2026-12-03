@@ -29,13 +29,6 @@
 macro_rules! starlark_complex_value {
     ($v:vis $x:ident) => {
         const _: () = {
-            $crate::register_simple_vtable_entry!($x<'static>);
-
-            // SAFETY: The vtable entry is registered above. The deser type id
-            // is lifetime-erased, so registering the `'static` instantiation
-            // covers the frozen form at any heap lifetime.
-            unsafe impl<'v> $crate::__derive_refs::VtableRegistered for $x<'v> {}
-
             impl<'fv> $crate::values::AllocFrozenRepresentation<'fv> for $x<'fv> {
                 type Repr = Self;
 

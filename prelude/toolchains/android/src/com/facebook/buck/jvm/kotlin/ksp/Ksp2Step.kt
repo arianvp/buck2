@@ -71,6 +71,10 @@ class Ksp2Step(
      * KotlinExtraParams).
      */
     private val sourceOnlyAbiKspOptions: List<String> = emptyList(),
+    /**
+     * `option=value` pairs for KSP on a library step only (toolchain-set; see KotlinExtraParams).
+     */
+    private val libraryKspOptions: List<String> = emptyList(),
 ) : IsolatedStep {
 
   /** Whether this step runs on Remote Execution, read as `KotlinCDCommand` reads its platform. */
@@ -87,7 +91,9 @@ class Ksp2Step(
       try {
         noOpDetector.stepStarted()
         val (timed, cpu) =
-            Ksp2CpuMeter.measure { measureTimedValue { executeKsp2(stderr, context) } }
+            onOwnThread("ksp2 ${invokingRule.fullyQualifiedName}") {
+              Ksp2CpuMeter.measure { measureTimedValue { executeKsp2(stderr, context) } }
+            }
         val (exitCode, elapsed) = timed
         noOpDetector.stepFinished()
         val durationMs = elapsed.inWholeMilliseconds
@@ -155,14 +161,20 @@ class Ksp2Step(
   private fun executeKsp2(
       stdErr: PrintStream,
       context: IsolatedExecutionContext,
+  ): KotlinSymbolProcessing.ExitCode = URLClassLoader(
+      kspProcessorsClasspathList.map { File(it).toURI().toURL() }.toTypedArray(),
+      filteringClassLoader,
+  )
+      .use { executeKsp2(stdErr, context, it) }
+
+  private fun executeKsp2(
+      stdErr: PrintStream,
+      context: IsolatedExecutionContext,
+      processorClassloader: ClassLoader,
   ): KotlinSymbolProcessing.ExitCode {
     val logger = BuckKsp2Logger(stdErr)
 
     // Load processors
-    val processorClassloader: ClassLoader = URLClassLoader(
-        kspProcessorsClasspathList.map { File(it).toURI().toURL() }.toTypedArray(),
-        filteringClassLoader,
-    )
     val processorProviders =
         ServiceLoader.load(
                 processorClassloader.loadClass(
@@ -388,9 +400,11 @@ class Ksp2Step(
       apOptions[paramAndValue[0]] = paramAndValue[1]
     }
 
-    if (invokingRule.isSourceOnlyAbi) {
-      apOptions.putAll(sourceOnlyAbiOptions(sourceOnlyAbiKspOptions))
-    }
+    apOptions.putAll(
+        kspOptions(
+            if (invokingRule.isSourceOnlyAbi) sourceOnlyAbiKspOptions else libraryKspOptions,
+        ),
+    )
 
     apOptions["com.facebook.buck.kotlin.ksp_generated_out_path"] = kotlinPluginGeneratedOutFullPath
     return apOptions
@@ -444,14 +458,13 @@ class Ksp2Step(
 
     private val LOG: Logger = Logger.get(Ksp2Step::class.java)
 
-    /** The toolchain's `option=value` pairs for a source-only ABI step, as KSP options. */
+    /** The toolchain's `option=value` pairs for this kind of step, as KSP options. */
     @JvmStatic
-    fun sourceOnlyAbiOptions(options: List<String>): Map<String, String> =
-        options.associate { option ->
-          val key = option.substringBefore('=')
-          check(key.isNotEmpty() && key.length < option.length) { "not `option=value`: $option" }
-          key to option.substring(key.length + 1)
-        }
+    fun kspOptions(options: List<String>): Map<String, String> = options.associate { option ->
+      val key = option.substringBefore('=')
+      check(key.isNotEmpty() && key.length < option.length) { "not `option=value`: $option" }
+      key to option.substring(key.length + 1)
+    }
 
     private const val PROCESSOR_OUTPUT_EXTRAS_KEY = "ksp2_processor_generated_files"
 
@@ -499,8 +512,8 @@ class Ksp2Step(
      *
      * KSP2 needs jdkHome to resolve JDK types (java.lang.AutoCloseable, etc.) for JVM targets.
      * Android targets use android.jar instead and do not need jdkHome — returns null when
-     * javaBinary is absent so callers can skip setting jdkHome (KSP2 defaults to
-     * System.getProperty("java.home")).
+     * javaBinary is absent so callers can skip setting jdkHome. Without jdkHome, KSP2 resolves no
+     * JDK types: `KSPJvmConfig.Builder` leaves it null.
      *
      * Similar to compile_kotlin.py's _get_jdk_home() which uses jdk_locator, this invokes the java
      * binary with -XshowSettings:properties to discover java.home at action time. The java binary
@@ -545,6 +558,35 @@ class Ksp2Step(
                       "Output (first 500 chars): ${output.take(500)}",
               )
       return File(path)
+    }
+
+    /**
+     * Runs [block] on a new thread that ends with it. Processors leave thread locals behind (for
+     * example jackson-core's `BufferRecycler`) whose values keep the processor class loader
+     * reachable; on a reused worker thread, every action's loader would stay alive.
+     *
+     * Never returns while [block] still runs: an interrupt is passed on to the step thread, which
+     * is then awaited to the end before the [InterruptedException] is rethrown.
+     */
+    @JvmStatic
+    fun <T> onOwnThread(name: String, block: () -> T): T {
+      var result: Result<T>? = null
+      val thread = Thread({ result = runCatching(block) }, name)
+      thread.start()
+      try {
+        thread.join()
+      } catch (e: InterruptedException) {
+        thread.interrupt()
+        while (thread.isAlive) {
+          try {
+            thread.join()
+          } catch (again: InterruptedException) {
+            e.addSuppressed(again)
+          }
+        }
+        throw e
+      }
+      return result!!.getOrThrow()
     }
 
     private val filteringClassLoader = FilteringClassLoader(

@@ -30,7 +30,8 @@ use crate::typing::callable::TyCallable;
 use crate::typing::error::TypingOrInternalError;
 use crate::typing::function::TyCustomFunctionImpl;
 use crate::typing::oracle::ctx::TypingOracleCtx;
-use crate::typing::structs::TyStruct;
+use crate::typing::structural::TyStructural;
+use crate::typing::structural::TyStructuralKind;
 use crate::util::arc_str::ArcStr;
 
 #[derive(
@@ -65,7 +66,8 @@ impl TyCustomFunctionImpl for StructType {
             fields.push((ArcStr::from(*name), ty.clone()));
         }
         let extra = args.kwargs.is_some();
-        Ok(Ty::custom(TyStruct {
+        Ok(Ty::structural(TyStructural {
+            kind: TyStructuralKind::Struct,
             fields: MiniFixedSortedMap::from_iter(fields),
             extra,
         }))

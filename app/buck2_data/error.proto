@@ -134,6 +134,8 @@ enum ErrorTag {
   // Server received SIGBUS for an address in its own executable's loaded
   // segments
   SERVER_SIGBUS_EXECUTABLE = 405;
+  // Server was killed with SIGKILL
+  SERVER_SIGKILL = 406;
   // Server disconnect with no error but memory pressure was detected.
   SERVER_MEMORY_PRESSURE = 401;
   DAEMON_OOM_KILLED = 404;
@@ -322,6 +324,9 @@ enum ErrorTag {
   RE_USER_QUOTA = 1341;
   RE_USER_BAD_CERTS = 1342;
   RE_ACTION_LOST_WORKERS = 1343;
+  // A server does not have the digest function that the build computes digests
+  // with.
+  RE_UNSUPPORTED_DIGEST_FUNCTION = 1344;
 
   // Dice Errors
   // Value: https://fburl.com/code/5dxzaw41

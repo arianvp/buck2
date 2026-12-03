@@ -918,6 +918,7 @@ dependencies = [
  "starlark",
  "starlark_map",
  "strong_hash",
+ "tokio",
  "tracing",
 ]
 
@@ -1742,7 +1743,6 @@ dependencies = [
  "async-trait",
  "buck2_cli_proto",
  "buck2_client_ctx",
- "buck2_common",
  "buck2_data",
  "buck2_error",
  "buck2_event_observer",
@@ -1848,6 +1848,7 @@ dependencies = [
  "digest 0.11.3",
  "dirs",
  "dupe",
+ "embed",
  "fbinit",
  "futures 0.3.34",
  "globset",
@@ -1875,6 +1876,7 @@ dependencies = [
  "strsim",
  "tempfile",
  "test-case",
+ "tikv-jemalloc-ctl",
  "tokio",
  "tonic",
  "tower",
@@ -1977,6 +1979,7 @@ dependencies = [
  "derivative",
  "derive_more 2.1.1",
  "dupe",
+ "embed",
  "equivalent",
  "futures 0.3.34",
  "hex",
@@ -2140,6 +2143,7 @@ dependencies = [
  "dice",
  "dice_futures",
  "dupe",
+ "embed",
  "futures 0.3.34",
  "mini_vec",
  "pagable",
@@ -2279,7 +2283,6 @@ dependencies = [
  "jiff",
  "pin-project",
  "prost",
- "prost-types",
  "regex",
  "serde",
  "serde_json",
@@ -2568,6 +2571,7 @@ dependencies = [
  "futures 0.3.34",
  "hex",
  "notify",
+ "pagable",
  "regex",
  "serde",
  "tempfile",
@@ -2634,6 +2638,7 @@ dependencies = [
  "derive_more 2.1.1",
  "dunce",
  "dupe",
+ "embed",
  "libc",
  "lock_free_hashtable",
  "memchr",
@@ -3546,8 +3551,10 @@ dependencies = [
  "buck2_env",
  "buck2_error",
  "buck2_wrapper_common",
+ "derivative",
  "dice_futures",
  "dupe",
+ "embed",
  "libc",
  "mini_vec",
  "pagable",
@@ -4514,6 +4521,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "derive_fields"
+version = "0.1.0"
+dependencies = [
+ "proc-macro2",
+ "quote",
+ "syn 3.0.9",
+]
+
+[[package]]
 name = "derive_more"
 version = "1.0.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -4577,6 +4593,7 @@ dependencies = [
  "dice_error",
  "dice_futures",
  "dupe",
+ "embed",
  "futures 0.3.34",
  "indoc",
  "itertools 0.15.0",
@@ -5013,6 +5030,31 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "52c8d4141cf0f60fb2f7aefaf352d3ffa5171ef0ab09731c64391801e95e48f1"
 dependencies = [
  "bytemuck",
+]
+
+[[package]]
+name = "embed"
+version = "0.1.0"
+dependencies = [
+ "allocative",
+ "compact_str",
+ "dupe",
+ "embed_derive",
+ "mini_map",
+ "mini_vec",
+ "pagable",
+ "serde",
+ "strong_hash",
+]
+
+[[package]]
+name = "embed_derive"
+version = "0.1.0"
+dependencies = [
+ "derive_fields",
+ "proc-macro2",
+ "quote",
+ "syn 3.0.9",
 ]
 
 [[package]]
@@ -9029,11 +9071,13 @@ version = "0.1.0"
 dependencies = [
  "anyhow",
  "async-compression",
+ "blake3",
  "buck2_re_configuration",
  "buck2_util",
  "dupe",
  "futures 0.3.34",
  "h2",
+ "hex",
  "http",
  "http-body",
  "http-body-util",
@@ -9045,6 +9089,8 @@ dependencies = [
  "rand 0.10.3",
  "re_grpc_proto",
  "regex",
+ "sha1 0.11.0",
+ "sha2 0.11.1",
  "tempfile",
  "thiserror 2.0.21",
  "tokio",
@@ -10453,6 +10499,7 @@ dependencies = [
 name = "strong_hash_derive"
 version = "0.1.0"
 dependencies = [
+ "derive_fields",
  "quote",
  "syn 3.0.9",
 ]
@@ -10462,6 +10509,7 @@ name = "strong_hash_tests"
 version = "0.1.0"
 dependencies = [
  "blake3",
+ "embed",
  "strong_hash",
 ]
 
@@ -10870,6 +10918,17 @@ dependencies = [
  "quick-error",
  "weezl",
  "zune-jpeg",
+]
+
+[[package]]
+name = "tikv-jemalloc-ctl"
+version = "0.7.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "3a184c43b8ab2f41df2733b55556e3f5f632f4aeaa205b1bb018f574b7f5f142"
+dependencies = [
+ "libc",
+ "paste",
+ "tikv-jemalloc-sys",
 ]
 
 [[package]]

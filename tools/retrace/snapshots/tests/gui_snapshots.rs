@@ -31,6 +31,7 @@
 
 use std::path::PathBuf;
 use std::sync::Arc;
+use std::sync::atomic::AtomicBool;
 use std::sync::atomic::AtomicU64;
 use std::sync::atomic::Ordering;
 use std::time::Duration;
@@ -283,6 +284,25 @@ fn shell_smoke() {
     snapshot(&mut h, "shell_smoke");
 }
 
+/// A conversion that warned says so above the menu bar until dismissed. One that did not adds
+/// nothing there.
+#[test]
+fn conversion_warnings_show_until_dismissed() {
+    let mut h = harness(ready());
+    assert!(h.query_by_label("Event-log warnings").is_none());
+
+    let warning = "the log stopped decoding 7 records in: fixture";
+    h.state_mut().open_warnings = vec![warning.to_owned()];
+    h.run();
+    h.get_by_label("Event-log warnings");
+    h.get_by_label(warning);
+    h.get_by_role_and_label(egui::accesskit::Role::Button, "Dismiss")
+        .click();
+    h.run();
+    assert!(h.query_by_label("Event-log warnings").is_none());
+    assert!(h.state().open_warnings.is_empty());
+}
+
 #[test]
 fn command_timeline_without_profile_does_not_claim_whole_command_duration() {
     let mut app = ready();
@@ -417,12 +437,9 @@ fn command_only_profile_is_main_content_without_action_controls() {
     assert!(h.query_by_label("Longest recorded examples").is_some());
     h.get_by_label("Copy command ID").click();
     h.run();
-    h.get_by_label("View").click();
+    h.get_by_label("Help").click();
     h.run();
-    h.query_by_label("Parts of the window, and keys  ?")
-        .or_else(|| h.query_by_label("Keyboard shortcuts"))
-        .unwrap()
-        .click();
+    h.get_by_label("Parts of the window, and keys  ?").click();
     h.run();
     assert!(h.state().panels.help);
 }
@@ -807,6 +824,281 @@ fn analysis_menu_order_and_command_timeline_is_opt_in() {
     h.get_by_label("Where the command spent time");
 }
 
+/// The critical path opens from the menu bar itself, without a trip through the Analysis menu.
+#[test]
+fn critical_path_opens_from_the_menu_bar() {
+    let mut h = harness(ready());
+    assert!(!h.state().panels.cp);
+    h.get_by_role_and_label(egui::accesskit::Role::Button, "Critical path")
+        .click();
+    h.run();
+    assert!(h.state().panels.cp && !h.state().panels.reported_cp);
+}
+
+/// Without a dependency graph the button opens the path buck2 reported, when the log has one.
+#[test]
+fn critical_path_button_falls_back_to_the_path_buck2_reported() {
+    let mut app = ready();
+    Arc::get_mut(&mut app.tr)
+        .expect("fixture trace is uniquely owned")
+        .runs[0]
+        .command_profile = Some(command_profile_example());
+    app.command_view = gui::command_ui::State::new(&app.tr, app.run_id.as_deref());
+    app.gstate = gui::GState::Absent;
+    let mut h = harness(app);
+    h.get_by_role_and_label(egui::accesskit::Role::Button, "Critical path")
+        .click();
+    h.run();
+    assert!(h.state().panels.reported_cp && !h.state().panels.cp);
+}
+
+/// With no dependency graph and no path reported by buck2, the button has nothing to open.
+#[test]
+fn critical_path_button_does_nothing_without_a_graph_or_a_reported_path() {
+    let mut app = ready();
+    app.gstate = gui::GState::Absent;
+    let mut h = harness(app);
+    h.get_by_role_and_label(egui::accesskit::Role::Button, "Critical path")
+        .click();
+    h.run();
+    assert!(!h.state().panels.cp && !h.state().panels.reported_cp);
+}
+
+/// Opens the Help menu of the window `h` drives and chooses `item` in it.
+fn choose_help<State>(h: &mut egui_kittest::Harness<'_, State>, item: &str) {
+    h.get_by_role_and_label(egui::accesskit::Role::Button, "Help")
+        .click();
+    h.run();
+    h.get_by_label(item).click();
+    h.run();
+}
+
+/// Help is the last menu on the bar. It has the page to start with, what explains the window,
+/// the manual's sections, the reference documents and what this retrace is.
+#[test]
+fn the_help_menu_is_last_on_the_bar_and_lists_the_help_pages() {
+    let mut h = harness(ready());
+    let x = [
+        "Open",
+        "Analysis",
+        "View",
+        "Critical path",
+        "Build timeline",
+        "Help",
+    ]
+    .map(|label| {
+        h.get_by_role_and_label(egui::accesskit::Role::Button, label)
+            .rect()
+            .center()
+            .x
+    });
+    assert!(x.windows(2).all(|pair| pair[0] < pair[1]), "{x:?}");
+
+    h.get_by_role_and_label(egui::accesskit::Role::Button, "Help")
+        .click();
+    h.run();
+    let y = [
+        "Getting started",
+        "Parts of the window, and keys  ?",
+        "Stage glossary",
+        "Overview",
+        "Input",
+        "Timeline navigation",
+        "Settings",
+        "The stage taxonomy",
+        "The honesty contract",
+        "About retrace",
+    ]
+    .map(|item| h.get_by_label(item).rect().center().y);
+    assert!(y.windows(2).all(|pair| pair[0] < pair[1]), "{y:?}");
+    assert_eq!(gui::help_menu::showing(&h.ctx), None);
+
+    h.get_by_label("Getting started").click();
+    h.run();
+    assert_eq!(gui::help_menu::showing(&h.ctx), Some("Getting started"));
+    h.get_by_label("Open a command");
+    h.get_by_label("retrace --last");
+}
+
+/// What explains an open command's window is under Help, and no longer under View.
+#[test]
+fn the_keys_and_the_stage_glossary_open_from_the_help_menu() {
+    let mut view = harness(ready());
+    view.get_by_role_and_label(egui::accesskit::Role::Button, "View")
+        .click();
+    view.run();
+    view.get_by_label_contains("Find action");
+    assert!(view.query_by_label("Stage glossary").is_none());
+    assert!(
+        view.query_by_label("Parts of the window, and keys  ?")
+            .is_none()
+    );
+
+    let mut h = harness(ready());
+    choose_help(&mut h, "Stage glossary");
+    assert!(h.state().panels.glossary);
+    // a popup inside the main window can lie over the menu bar, so the first is closed
+    h.key_press_modifiers(egui::Modifiers::SHIFT, egui::Key::Escape);
+    h.run();
+    choose_help(&mut h, "Parts of the window, and keys  ?");
+    assert!(h.state().panels.help);
+}
+
+/// A link in a page opens the page it names, and the box at the top of the window opens any
+/// page.
+#[test]
+fn a_help_page_leads_to_the_others() {
+    let mut h = harness(ready());
+    choose_help(&mut h, "Getting started");
+    // the link is near the end of the page, below what the window shows at first
+    h.get_by_label("Settings").scroll_to_me();
+    h.run();
+    h.get_by_label("Settings").click();
+    h.run();
+    assert_eq!(gui::help_menu::showing(&h.ctx), Some("Settings"));
+    h.get_by_label("$RETRACE_CONFIG");
+
+    h.get_by_role(egui::accesskit::Role::ComboBox).click();
+    h.run();
+    h.get_by_label("Integration boundaries").click();
+    h.run();
+    assert_eq!(
+        gui::help_menu::showing(&h.ctx),
+        Some("Integration boundaries")
+    );
+    // a cell of that page's table
+    h.get_by_label("Remote Command ID download");
+}
+
+/// The Help window says what this retrace is and where it keeps things.
+#[test]
+fn about_retrace_names_the_build_and_where_things_are_kept() {
+    let mut h = harness(ready());
+    choose_help(&mut h, "About retrace");
+    assert_eq!(gui::help_menu::showing(&h.ctx), Some("About retrace"));
+    h.get_by_label("A viewer for Buck2 build traces.");
+    for name in [
+        "Version",
+        "Program",
+        "Settings file",
+        "Local cache",
+        "Buck2",
+        "Source and bug reports",
+    ] {
+        h.get_by_label(name);
+    }
+    // the links say where they lead
+    h.get_by_label("buck2.build");
+    h.get_by_label("github.com/facebook/buck2");
+}
+
+/// ⇧Esc closes the Help window with the other popups.
+#[test]
+fn shift_escape_closes_the_help_window() {
+    let mut h = harness(ready());
+    choose_help(&mut h, "Getting started");
+    assert!(gui::help_menu::showing(&h.ctx).is_some());
+    h.key_press_modifiers(egui::Modifiers::SHIFT, egui::Key::Escape);
+    h.run();
+    assert_eq!(gui::help_menu::showing(&h.ctx), None);
+}
+
+/// A document with every kind of block the help pages are written in, and the link that was
+/// clicked in it.
+struct SamplePage {
+    blocks: Vec<gui::markdown::Block>,
+    followed: Option<String>,
+}
+
+const SAMPLE_PAGE: &str = "\
+# A page
+
+A paragraph with **strong** and *emphasized* words, `code`, a [link](other.md) and a
+[reference](nowhere.md) that leads to no page. It is long enough to be wrapped where the
+window ends, and goes on on the line below.
+
+## A section
+
+- A bullet.
+- A bullet that goes on
+  over a second line, with `code`.
+
+1. First.
+2. Second.
+
+    indented --code
+
+```
+fenced code
+```
+
+| Stage | Measured by |
+| --- | --- |
+| `queue_us` | client |
+| execution | **worker** |
+";
+
+/// Every kind of block is drawn, and a link that leads to a page can be followed.
+#[test]
+fn a_help_page_draws_every_kind_of_block() {
+    let state = SamplePage {
+        blocks: gui::markdown::parse(SAMPLE_PAGE),
+        followed: None,
+    };
+    let mut h = egui_kittest::Harness::builder()
+        .with_size(egui::vec2(620.0, 470.0))
+        .with_options(snapshot_options())
+        .build_ui_state(
+            |ui, page: &mut SamplePage| {
+                egui::CentralPanel::default().show(ui, |ui| {
+                    let leads = |target: &str| target == "other.md";
+                    if let Some(target) = gui::markdown::show(ui, &page.blocks, &leads) {
+                        page.followed = Some(target);
+                    }
+                });
+            },
+            state,
+        );
+    gui::install_fonts(&h.ctx);
+    h.run();
+    for text in [
+        "A page",
+        "strong",
+        "emphasized",
+        "A section",
+        "A bullet.",
+        "First.",
+        "indented --code",
+        "fenced code",
+        "Measured by",
+        "queue_us",
+        "worker",
+    ] {
+        h.get_by_label(text);
+    }
+    snapshot(&mut h, "help_page_blocks");
+
+    h.get_by_label("reference").click();
+    h.run();
+    assert_eq!(h.state().followed, None, "it leads to no page");
+    h.get_by_label("link").click();
+    h.run();
+    assert_eq!(h.state().followed.as_deref(), Some("other.md"));
+}
+
+/// ⇧Esc closes every popup at once.
+#[test]
+fn shift_escape_closes_every_popup() {
+    let mut app = ready();
+    app.panels.cp = true;
+    app.panels.command = true;
+    let mut h = harness(app);
+    assert!(h.state().panels.cp && h.state().panels.command);
+    h.key_press_modifiers(egui::Modifiers::SHIFT, egui::Key::Escape);
+    h.run();
+    assert!(!h.state().panels.cp && !h.state().panels.command);
+}
+
 #[test]
 fn timeline_canvas() {
     // no windows: the ruler, concurrency strip, gutter, bars with cache
@@ -1017,6 +1309,16 @@ fn detail_popup_and_cp_walker() {
     let mut h = harness(app);
     h.run();
     snapshot(&mut h, "detail_and_walker");
+}
+
+/// An action's name is drawn on its bar, over stretches of the bar's own colour and over the
+/// paler stretches between them. The usual dark ink is hard to read on some class colours, and
+/// over a stretch of such a colour the name is drawn in white.
+#[test]
+fn a_bars_name_is_readable_over_its_own_colour() {
+    let mut h = harness(ready_over("activity"));
+    h.run();
+    snapshot(&mut h, "bar_name_over_its_own_colour");
 }
 
 /// Schematic client-state fixtures, not additional production measurements.
@@ -1941,4 +2243,1386 @@ fn longest_actions_show_the_data_each_action_moved() {
     // `y (rustc emit)` recorded 5,000,000 bytes of inputs and ran locally, so it shows its
     // logical input size and no RE transfer.
     h.get_by_label("4.8 MiB");
+}
+
+/// Runs frames until the window stops asking for more. While a worker thread is still reading
+/// for it, a screen asks again every frame, which `Harness::run` gives up on after a few.
+fn settle<State>(h: &mut egui_kittest::Harness<'_, State>) {
+    let deadline = Instant::now() + Duration::from_secs(60);
+    while h.try_run().is_err() {
+        assert!(
+            Instant::now() < deadline,
+            "the window never stopped asking for another frame"
+        );
+        std::thread::sleep(Duration::from_millis(5));
+    }
+}
+
+/// What the empty window's harness holds: the chooser, the checkout it lists, why the window is
+/// empty, and the last thing it asked to open.
+struct EmptyWindow {
+    chooser: gui::open::Chooser,
+    root: PathBuf,
+    notice: Option<gui::open::Notice>,
+    req: Option<gui::open::Request>,
+}
+
+/// The moment the chooser's tests take it to be: 18:00 on 2026-11-21, UTC. The table names
+/// days and tells times of day, so a picture of it would otherwise depend on when and where the
+/// test ran.
+fn demo_now() -> std::time::SystemTime {
+    std::time::UNIX_EPOCH + Duration::from_secs(1_795_284_000)
+}
+
+/// The empty window over the checkout at `root`, 1100 by 400.
+fn empty_window_harness(
+    root: PathBuf,
+    notice: Option<gui::open::Notice>,
+) -> egui_kittest::Harness<'static, EmptyWindow> {
+    empty_window_harness_with(gui::open::Chooser::at_utc(demo_now()), root, notice)
+}
+
+/// The empty window with `chooser` in it, over the checkout at `root`, 1100 by 400.
+fn empty_window_harness_with(
+    chooser: gui::open::Chooser,
+    root: PathBuf,
+    notice: Option<gui::open::Notice>,
+) -> egui_kittest::Harness<'static, EmptyWindow> {
+    empty_window_harness_sized(chooser, root, notice, egui::vec2(1100.0, 400.0))
+}
+
+/// The empty window with `chooser` in it, over the checkout at `root`, as large as `size`.
+fn empty_window_harness_sized(
+    chooser: gui::open::Chooser,
+    root: PathBuf,
+    notice: Option<gui::open::Notice>,
+    size: egui::Vec2,
+) -> egui_kittest::Harness<'static, EmptyWindow> {
+    let state = EmptyWindow {
+        chooser,
+        root,
+        notice,
+        req: None,
+    };
+    let h = egui_kittest::Harness::builder()
+        .with_size(size)
+        .with_options(snapshot_options())
+        .build_ui_state(
+            |ui, w: &mut EmptyWindow| {
+                let req = gui::open::empty_screen(&mut w.chooser, w.notice.as_ref(), &w.root, ui);
+                if req.is_some() {
+                    w.req = req;
+                }
+            },
+            state,
+        );
+    gui::install_fonts(&h.ctx);
+    h
+}
+
+/// What a made-up record of commands answers: two of the asker's own commands, on other
+/// machines, or for a search one command of someone else's.
+fn made_up_record(query: &retrace::remote::Query, _: &AtomicBool) -> retrace::remote::Answer {
+    use retrace::types::Outcome;
+    let command = |id: &str, user: &str, host: &str, minutes_ago: u64, outcome: Outcome| {
+        retrace::remote::Command {
+            id: id.to_owned(),
+            command: "build".to_owned(),
+            args: ["build", "@fbcode//mode/opt", "fbcode//elsewhere:target"]
+                .map(str::to_owned)
+                .to_vec(),
+            started: Some(demo_now() - Duration::from_secs(60 * minutes_ago)),
+            took: Some(Duration::from_secs(95)),
+            outcome,
+            host: host.to_owned(),
+            checkout: "/data/checkout".to_owned(),
+            user: user.to_owned(),
+            log_bytes: 3 * 1024 * 1024,
+        }
+    };
+    let commands = if query.text.is_empty() {
+        vec![
+            command(
+                "1a2b3c4d-0000-4000-8000-000000000001",
+                "me",
+                "devvm7.example.com",
+                30,
+                Outcome::Success,
+            ),
+            command(
+                "1a2b3c4d-0000-4000-8000-000000000002",
+                "me",
+                "laptop.example.com",
+                300,
+                Outcome::Failed,
+            ),
+        ]
+    } else {
+        vec![command(
+            SOMEONES,
+            "someone",
+            "devvm9.example.com",
+            45,
+            Outcome::Success,
+        )]
+    };
+    Ok(commands.into())
+}
+
+/// The Command ID of the command that a search of the made-up record finds.
+const SOMEONES: &str = "9f8e7d6c-0000-4000-8000-000000000003";
+
+/// Where there is a record of commands to ask, the list also has the commands the same person
+/// ran elsewhere, on any machine, and Enter in the box searches everyone's for its text. Such a
+/// command opens by its Command ID: it has no log on this machine.
+#[test]
+fn the_empty_window_lists_commands_from_other_machines_and_enter_searches_everyones() {
+    let checkout = DemoCheckout::new();
+    let chooser = gui::open::Chooser::at_utc(demo_now()).asking(made_up_record);
+    let mut h = empty_window_harness_with(chooser, checkout.root.clone(), None);
+    settle(&mut h);
+    h.get_by_label(DEMO_BUILD);
+    h.get_by_label_contains("devvm7: /data/checkout");
+    h.get_by_label_contains("laptop: /data/checkout");
+    h.get_by_label(
+        "your commands of the last 7 days, on every machine \u{00b7} type to narrow the list, \
+         Enter to search everyone's commands",
+    );
+    assert!(
+        h.query_by_label("Search everyone's commands").is_none()
+            && h.query_by_label("Recent commands").is_none(),
+        "the box searches, and the list says what it shows: neither has a button or a heading"
+    );
+    snapshot(&mut h, "empty_window_commands_from_elsewhere");
+
+    let input = h.get_by_role(egui::accesskit::Role::TextInput);
+    input.focus();
+    input.type_text("elsewhere");
+    settle(&mut h);
+    assert!(
+        h.query_by_label_contains(", someone, ").is_none(),
+        "nobody else's commands are listed until they are searched for"
+    );
+    h.get_by_label("your commands that have this text \u{00b7} Enter searches everyone's commands");
+    h.key_press(egui::Key::Enter);
+    settle(&mut h);
+    h.get_by_label("1 of everyone's commands of the last 7 days");
+    h.get_by_label_contains("devvm9: /data/checkout");
+    h.get_by_label_contains(", someone, build, ").click();
+    settle(&mut h);
+    match h.state_mut().req.take() {
+        Some(gui::open::Request::Ingest(retrace::ingest::Source::TraceId(id), _)) => {
+            assert_eq!(id, SOMEONES);
+        }
+        _ => panic!("a command from elsewhere should open by its Command ID"),
+    }
+}
+
+/// How often the record that fails at first was searched.
+static SEARCHES_OF_THE_RECORD_THAT_FAILS_AT_FIRST: AtomicU64 = AtomicU64::new(0);
+
+/// A record of commands whose first search fails, and whose later ones find nothing.
+fn record_that_fails_at_first(
+    query: &retrace::remote::Query,
+    _: &AtomicBool,
+) -> retrace::remote::Answer {
+    if !query.text.is_empty()
+        && SEARCHES_OF_THE_RECORD_THAT_FAILS_AT_FIRST.fetch_add(1, Ordering::SeqCst) == 0
+    {
+        return Err(std::io::Error::other("no answer in 45 seconds").into());
+    }
+    Ok(retrace::remote::Found::default())
+}
+
+/// A search that failed is asked again by Enter, with the same text. A search that found
+/// nothing says how a person is found, and Enter does not ask again for what the list shows.
+#[test]
+fn a_search_that_failed_can_be_asked_again() {
+    let checkout = DemoCheckout::new();
+    let chooser = gui::open::Chooser::at_utc(demo_now()).asking(record_that_fails_at_first);
+    let mut h = empty_window_harness_with(chooser, checkout.root.clone(), None);
+    settle(&mut h);
+    let input = h.get_by_role(egui::accesskit::Role::TextInput);
+    input.focus();
+    input.type_text("some person");
+    settle(&mut h);
+    h.key_press(egui::Key::Enter);
+    settle(&mut h);
+    h.get_by_label("the search failed: no answer in 45 seconds \u{00b7} Enter asks again");
+
+    // the box still has the keyboard: whoever searches goes on typing, or presses Enter again
+    h.key_press(egui::Key::Enter);
+    settle(&mut h);
+    h.get_by_label(
+        "nothing found in everyone's commands of the last 7 days: a person is found by login \
+         name, or by first and last name",
+    );
+
+    h.key_press(egui::Key::Enter);
+    settle(&mut h);
+    assert_eq!(
+        SEARCHES_OF_THE_RECORD_THAT_FAILS_AT_FIRST.load(Ordering::SeqCst),
+        2,
+        "the record was asked once for each search, and not for what the list already shows"
+    );
+    assert!(h.state().req.is_none(), "there is no command to open");
+}
+
+/// Where there is a record of commands to ask, Enter still opens what the text names outright:
+/// a Command ID is not searched for.
+#[test]
+fn where_there_is_a_record_enter_still_opens_the_command_id_in_the_box() {
+    let checkout = DemoCheckout::new();
+    let chooser = gui::open::Chooser::at_utc(demo_now()).asking(made_up_record);
+    let mut h = empty_window_harness_with(chooser, checkout.root.clone(), None);
+    settle(&mut h);
+    let id = "3d4e5f60-7182-493a-a4b5-c6d7e8f9012a";
+    let input = h.get_by_role(egui::accesskit::Role::TextInput);
+    input.focus();
+    input.type_text(id);
+    settle(&mut h);
+    h.get_by_label("your commands that have this text \u{00b7} Enter opens it");
+    h.key_press(egui::Key::Enter);
+    settle(&mut h);
+    assert!(
+        matches!(
+            h.state_mut().req.take(),
+            Some(gui::open::Request::Ingest(retrace::ingest::Source::TraceId(typed), _)) if typed == id
+        ),
+        "Enter should open the Command ID in the box"
+    );
+}
+
+/// Where there is a record of commands to ask, Enter searches everyone's commands for the text
+/// even when the text leaves one of the listed commands. The Open button takes that one.
+#[test]
+fn enter_searches_everyones_commands_even_when_the_text_leaves_one_listed() {
+    let checkout = DemoCheckout::new();
+    let chooser = gui::open::Chooser::at_utc(demo_now()).asking(made_up_record);
+    let mut h = empty_window_harness_with(chooser, checkout.root.clone(), None);
+    settle(&mut h);
+    let input = h.get_by_role(egui::accesskit::Role::TextInput);
+    input.focus();
+    input.type_text("LIB-unit");
+    settle(&mut h);
+    h.get_by_label(DEMO_TEST);
+    assert!(
+        !h.get_by_role_and_label(egui::accesskit::Role::Button, "Open")
+            .accesskit_node()
+            .is_disabled(),
+        "the Open button takes the one command the text leaves"
+    );
+    h.get_by_label("your commands that have this text \u{00b7} Enter searches everyone's commands");
+    h.key_press(egui::Key::Enter);
+    settle(&mut h);
+    assert!(
+        h.state().req.is_none(),
+        "Enter searched everyone's commands, and opened nothing"
+    );
+    h.get_by_label("1 of everyone's commands of the last 7 days");
+    h.get_by_label(DEMO_TEST);
+    h.get_by_label_contains(", someone, build, ");
+}
+
+/// What a record that knows people by name answers a search: one command, of the person that
+/// the words of the search name.
+fn record_that_knows_a_name(
+    query: &retrace::remote::Query,
+    unwanted: &AtomicBool,
+) -> retrace::remote::Answer {
+    if query.text.is_empty() {
+        return Ok(retrace::remote::Found::default());
+    }
+    let mut found = made_up_record(query, unwanted)?;
+    for command in &mut found.commands {
+        command.user = "pexample".to_owned();
+    }
+    found.named = vec![retrace::remote::Named {
+        words: query.text.clone(),
+        people: vec![retrace::remote::Person {
+            login: "pexample".to_owned(),
+            name: "Pat Example".to_owned(),
+        }],
+    }];
+    Ok(found)
+}
+
+/// A search by a person's name lists what that person ran, and says who the words were read
+/// as. In a window too narrow for all the list says to fit on one line, it goes on below.
+/// Once the list shows what the text finds, Enter opens the one command left.
+#[test]
+fn a_search_by_a_persons_name_says_who_the_words_were_read_as() {
+    let checkout = DemoCheckout::new();
+    let chooser = gui::open::Chooser::at_utc(demo_now()).asking(record_that_knows_a_name);
+    // wide enough for the box and its buttons, and not for all the list says on one line
+    let size = egui::vec2(700.0, 400.0);
+    let mut h = empty_window_harness_sized(chooser, checkout.root.clone(), None, size);
+    // a blinking caret in the box would be in the picture on some runs and not on others
+    h.ctx
+        .all_styles_mut(|style| style.visuals.text_cursor.blink = false);
+    settle(&mut h);
+    let input = h.get_by_role(egui::accesskit::Role::TextInput);
+    input.focus();
+    input.type_text("pat example");
+    settle(&mut h);
+    h.key_press(egui::Key::Enter);
+    settle(&mut h);
+    let said = h
+        .get_by_label(
+            "1 of everyone's commands of the last 7 days; \"pat example\" was read as Pat \
+             Example (pexample) \u{00b7} Enter opens it",
+        )
+        .rect();
+    assert!(
+        said.max.x <= size.x,
+        "all that the list says should be inside the window: {said:?}"
+    );
+    h.get_by_label_contains(", pexample, build, ");
+    snapshot(&mut h, "empty_window_search_by_name");
+
+    // The list shows what the text finds, and one command is left: Enter opens it.
+    h.key_press(egui::Key::Enter);
+    settle(&mut h);
+    match h.state_mut().req.take() {
+        Some(gui::open::Request::Ingest(retrace::ingest::Source::TraceId(id), _)) => {
+            assert_eq!(id, SOMEONES);
+        }
+        _ => panic!("Enter should open the one command the search left, by its Command ID"),
+    }
+}
+
+/// The window with no command in it has the Help menu too, without what explains an open
+/// command's window.
+#[test]
+fn the_window_with_no_command_has_the_help_menu() {
+    let checkout = DemoCheckout::new();
+    let mut h = empty_window_harness(checkout.root.clone(), None);
+    settle(&mut h);
+    h.get_by_role_and_label(egui::accesskit::Role::Button, "Help")
+        .click();
+    h.run();
+    h.get_by_label("Getting started");
+    assert!(h.query_by_label("Stage glossary").is_none());
+    assert!(
+        h.query_by_label("Parts of the window, and keys  ?")
+            .is_none()
+    );
+    h.get_by_label("About retrace").click();
+    h.run();
+    assert_eq!(gui::help_menu::showing(&h.ctx), Some("About retrace"));
+    h.get_by_label("Settings file");
+
+    h.key_press_modifiers(egui::Modifiers::SHIFT, egui::Key::Escape);
+    h.run();
+    assert_eq!(
+        gui::help_menu::showing(&h.ctx),
+        None,
+        "⇧Esc should close it"
+    );
+}
+
+/// A checkout with two commands in its log directory, for the chooser to list. Removed when
+/// dropped.
+struct DemoCheckout {
+    root: PathBuf,
+    logs: PathBuf,
+    /// `buck2 build --show-output @fbcode//mode/opt fbcode//demo:lib`, started in `fbcode` the
+    /// evening before [`demo_now`]. It failed after 12 minutes and left a 5 MiB log. The chooser
+    /// calls it [`DEMO_BUILD`].
+    build: PathBuf,
+    /// `buck2 test fbcode//demo:lib-unittest -- --regex smoke`, started in the checkout's root
+    /// six minutes before [`demo_now`]. It passed after 45 seconds and left a 300 KiB log. The
+    /// chooser calls it [`DEMO_TEST`].
+    test: PathBuf,
+}
+
+const DEMO_BUILD: &str = "Yesterday 9:18 PM, me, build, Failed, 12 minutes, 8f1c0e2a\u{2026}, \
+                          fbcode//demo:lib, opt, 5.0 MiB, fbcode";
+const DEMO_TEST: &str = "Today 5:53 PM, me, test, Success, 45 s, 9a2d1f3b\u{2026}, \
+                         fbcode//demo:lib-unittest, 300.0 KiB, checkout root";
+
+impl DemoCheckout {
+    /// A checkout whose logs say that `me` ran their commands.
+    fn new() -> Self {
+        Self::run_by(Some("me"))
+    }
+
+    /// A checkout whose logs say that `user` ran their commands, or do not say who did.
+    fn run_by(user: Option<&str>) -> Self {
+        static NEXT: AtomicU64 = AtomicU64::new(0);
+        let root = std::env::temp_dir().join(format!(
+            "retrace-demo-checkout-{}-{}",
+            std::process::id(),
+            NEXT.fetch_add(1, Ordering::Relaxed),
+        ));
+        let logs = root.join("buck-out/v2/log");
+        std::fs::create_dir_all(&logs).unwrap();
+        std::fs::write(root.join(".buckconfig"), b"").unwrap();
+        let build =
+            logs.join("20261120-090000_build_8f1c0e2a-4b77-4a2c-9e31-2d5f0a6c1b83_events.pb");
+        let test = logs.join("20261120-100000_test_9a2d1f3b-5c88-4b3d-8f42-3e6a1b7d2c94_events.pb");
+        // Fixed sizes, and times fixed against `demo_now`, so the listing draws the same text
+        // on every run.
+        let build_args = [
+            "buck2",
+            "build",
+            "--show-output",
+            "@fbcode//mode/opt",
+            "fbcode//demo:lib",
+        ];
+        let test_args = [
+            "buck2",
+            "test",
+            "fbcode//demo:lib-unittest",
+            "--",
+            "--regex",
+            "smoke",
+        ];
+        for (log, args, started_in, succeeded, bytes, age, took) in [
+            (
+                &build,
+                build_args.as_slice(),
+                root.join("fbcode"),
+                false,
+                5 << 20,
+                Duration::from_secs(20 * 3600 + 30 * 60),
+                Duration::from_secs(12 * 60),
+            ),
+            (
+                &test,
+                test_args.as_slice(),
+                root.clone(),
+                true,
+                300 << 10,
+                Duration::from_secs(5 * 60 + 30),
+                Duration::from_secs(45),
+            ),
+        ] {
+            let ended = demo_now() - age;
+            retrace::ingest::testlog::finished_log(
+                log,
+                retrace::ingest::testlog::RUN_ID,
+                &retrace::ingest::testlog::Start {
+                    args,
+                    working_dir: &started_in.to_string_lossy(),
+                    at: ended - took,
+                    user,
+                },
+                &retrace::ingest::testlog::End { succeeded, bytes },
+            );
+            let file = std::fs::OpenOptions::new().write(true).open(log).unwrap();
+            file.set_modified(ended).unwrap();
+        }
+        Self {
+            root,
+            logs,
+            build,
+            test,
+        }
+    }
+
+    /// Writes an empty log for `command`, as a command run after the listing was read would.
+    fn run_later(&self, command: &str, uuid: &str) {
+        let name = format!("20261120-110000_{command}_{uuid}_events.pb.zst");
+        std::fs::write(self.logs.join(name), b"").unwrap();
+    }
+}
+
+impl Drop for DemoCheckout {
+    fn drop(&mut self) {
+        std::fs::remove_dir_all(&self.root).ok();
+    }
+}
+
+/// A bare `retrace` at a terminal opens on this window. Each recent command is a row of the
+/// table: when it started, its subcommand, how it ended, its Command ID, mode and target, how
+/// long it took, the size of its log and where it was started, without its options.
+/// Clicking a row opens that command's log, and a Command ID typed into the box opens that build.
+/// The list picks up logs written while it was on screen on Refresh, and after an Open.
+#[test]
+fn the_empty_window_opens_a_recent_command_or_a_typed_one() {
+    let checkout = DemoCheckout::new();
+    let mut h = empty_window_harness(checkout.root.clone(), None);
+    settle(&mut h);
+    assert!(h.state().req.is_none(), "drawing the window opens nothing");
+    h.get_by_label(DEMO_TEST);
+    h.get_by_label(DEMO_BUILD);
+    assert!(
+        h.get_by_role_and_label(egui::accesskit::Role::Button, "Open")
+            .accesskit_node()
+            .is_disabled(),
+        "with nothing typed there is nothing for Open to open"
+    );
+    // With no record of commands to ask, the list says whose commands it shows, and nothing
+    // of a search.
+    h.get_by_label("commands run in this checkout");
+    assert!(
+        h.query_by_label_contains("everyone's").is_none(),
+        "there is no record of commands to search here"
+    );
+    snapshot(&mut h, "empty_window");
+
+    // Resting the pointer on a row pops nothing up. A pop-up here would name the log's file,
+    // which nothing else on screen does.
+    let on_a_row = h
+        .get_by_label_contains("fbcode//demo:lib-unittest")
+        .rect()
+        .center();
+    h.event(egui::Event::PointerMoved(on_a_row));
+    // a tooltip would come up a few frames after the pointer stops
+    h.run_steps(10);
+    assert!(
+        h.query_by_label_contains("_events.pb").is_none(),
+        "a row of the list should have no hover text"
+    );
+    h.event(egui::Event::PointerGone);
+    settle(&mut h);
+
+    checkout.run_later("audit", "1b2c3d4e-5f60-4718-8293-a4b5c6d7e8f9");
+    settle(&mut h);
+    assert!(
+        h.query_by_label_contains("audit, ").is_none(),
+        "the listing is not re-read every frame"
+    );
+    h.get_by_role_and_label(egui::accesskit::Role::Button, "Refresh")
+        .click();
+    settle(&mut h);
+    // an empty file has no header to read, so it keeps the name its file gives it
+    h.get_by_label_contains("audit, ");
+
+    checkout.run_later("query", "2c3d4e5f-6071-4829-93a4-b5c6d7e8f901");
+    settle(&mut h);
+    assert!(h.query_by_label_contains("query, ").is_none());
+    h.get_by_label(DEMO_BUILD).click();
+    settle(&mut h);
+    match h.state_mut().req.take() {
+        Some(gui::open::Request::Ingest(retrace::ingest::Source::Path(path), root)) => {
+            assert_eq!(path, checkout.build);
+            assert_eq!(root, checkout.root);
+        }
+        _ => panic!("clicking a recent command did not open its log"),
+    }
+    h.get_by_label_contains("query, ");
+
+    let id = "8f1c0e2a-4b77-4a2c-9e31-2d5f0a6c1b83";
+    let input = h.get_by_role(egui::accesskit::Role::TextInput);
+    input.focus();
+    input.type_text(id);
+    settle(&mut h);
+    h.get_by_role_and_label(egui::accesskit::Role::Button, "Open")
+        .click();
+    settle(&mut h);
+    match h.state_mut().req.take() {
+        Some(gui::open::Request::Ingest(retrace::ingest::Source::TraceId(typed), _)) => {
+            assert_eq!(typed, id);
+        }
+        _ => panic!("a typed Command ID did not open that build"),
+    }
+}
+
+/// The empty window over `checkout` with `text` typed into its box.
+fn empty_window_with_typed(
+    checkout: &DemoCheckout,
+    text: &str,
+) -> egui_kittest::Harness<'static, EmptyWindow> {
+    let mut h = empty_window_harness(checkout.root.clone(), None);
+    settle(&mut h);
+    let input = h.get_by_role(egui::accesskit::Role::TextInput);
+    input.focus();
+    input.type_text(text);
+    settle(&mut h);
+    h
+}
+
+/// Typing in the box narrows the list to the commands the text is found in, and Enter opens the
+/// command when one is left.
+#[test]
+fn typing_narrows_the_list_and_enter_opens_the_one_command_left() {
+    let checkout = DemoCheckout::new();
+    let mut h = empty_window_with_typed(&checkout, "LIB-unit");
+    h.get_by_label(DEMO_TEST);
+    assert!(
+        h.query_by_label(DEMO_BUILD).is_none(),
+        "a command the text is not found in should leave the list"
+    );
+    h.key_press(egui::Key::Enter);
+    settle(&mut h);
+    match h.state_mut().req.take() {
+        Some(gui::open::Request::Ingest(retrace::ingest::Source::Path(path), _)) => {
+            assert_eq!(path, checkout.test);
+        }
+        _ => panic!("Enter did not open the one command left in the list"),
+    }
+}
+
+/// Text found in no listed command, and naming nothing else, opens nothing. The list says so.
+#[test]
+fn text_that_matches_nothing_says_so_and_opens_nothing() {
+    let checkout = DemoCheckout::new();
+    let mut h = empty_window_with_typed(&checkout, "no such target");
+    h.get_by_label("no listed command matches");
+    assert!(
+        h.get_by_role_and_label(egui::accesskit::Role::Button, "Open")
+            .accesskit_node()
+            .is_disabled()
+    );
+    h.key_press(egui::Key::Enter);
+    settle(&mut h);
+    assert!(h.state().req.is_none());
+}
+
+/// A link to a command opens the command it names, whether or not that command is listed.
+#[test]
+fn a_pasted_link_opens_the_command_it_names() {
+    let checkout = DemoCheckout::new();
+    let id = "3d4e5f60-7182-493a-a4b5-c6d7e8f9012a";
+    let link = format!("https://example.com/commands/{id}?tab=timeline");
+    let mut h = empty_window_with_typed(&checkout, &link);
+    h.get_by_label_contains("not in this list");
+    h.get_by_role_and_label(egui::accesskit::Role::Button, "Open")
+        .click();
+    settle(&mut h);
+    match h.state_mut().req.take() {
+        Some(gui::open::Request::Ingest(retrace::ingest::Source::TraceId(linked), _)) => {
+            assert_eq!(linked, id);
+        }
+        _ => panic!("a pasted link did not open the command it names"),
+    }
+}
+
+/// Enter acts on the text as it stands after the keys that came with it. A paste and the Enter
+/// after it can reach the window in one frame.
+#[test]
+fn enter_in_the_same_frame_as_the_text_opens_what_the_text_names() {
+    let checkout = DemoCheckout::new();
+    let mut h = empty_window_harness(checkout.root.clone(), None);
+    settle(&mut h);
+    h.get_by_role(egui::accesskit::Role::TextInput).focus();
+    settle(&mut h);
+    let id = "3d4e5f60-7182-493a-a4b5-c6d7e8f9012a";
+    // straight into the next frame's input: the harness gives each queued event a frame of its own
+    h.input_mut().events.extend([
+        egui::Event::Text(id.to_owned()),
+        egui::Event::Key {
+            key: egui::Key::Enter,
+            physical_key: None,
+            pressed: true,
+            repeat: false,
+            modifiers: egui::Modifiers::NONE,
+        },
+    ]);
+    settle(&mut h);
+    assert!(
+        matches!(
+            h.state_mut().req.take(),
+            Some(gui::open::Request::Ingest(retrace::ingest::Source::TraceId(typed), _)) if typed == id
+        ),
+        "Enter should open the Command ID that arrived in the same frame"
+    );
+}
+
+/// A link to a listed command, or the path of its log, narrows the list to that command. The
+/// list does not say of a command it holds that it is not in it.
+#[test]
+fn a_pasted_link_or_log_path_shows_the_listed_command_it_names() {
+    let checkout = DemoCheckout::new();
+    let link = "https://example.com/commands/8f1c0e2a-4b77-4a2c-9e31-2d5f0a6c1b83?tab=timeline";
+    let path = checkout.build.to_string_lossy().into_owned();
+    for pasted in [link, path.as_str()] {
+        let h = empty_window_with_typed(&checkout, pasted);
+        h.get_by_label(DEMO_BUILD);
+        assert!(
+            h.query_by_label(DEMO_TEST).is_none(),
+            "{pasted} should narrow the list to the command it names"
+        );
+        assert!(
+            h.query_by_label_contains("not in this list").is_none(),
+            "{pasted} names a command that is in the list"
+        );
+    }
+}
+
+/// `retrace --last` shows this instead of a command that ran no actions: the reason, which
+/// names that command by its Command ID, then the same list.
+#[test]
+fn a_newest_command_with_no_actions_gives_way_to_the_list_with_the_reason() {
+    let checkout = DemoCheckout::new();
+    let mut h = empty_window_harness(
+        checkout.root.clone(),
+        Some(gui::open::Notice::NothingToShow {
+            command_id: Some("9a2d1f3b-5c88-4b3d-8f42-3e6a1b7d2c94".to_owned()),
+        }),
+    );
+    settle(&mut h);
+    h.get_by_label_contains(
+        "The newest command, 9a2d1f3b-5c88-4b3d-8f42-3e6a1b7d2c94, ran no actions",
+    );
+    h.get_by_label(DEMO_TEST);
+    snapshot(&mut h, "empty_window_nothing_to_show");
+}
+
+/// Outside a checkout there are no commands to list. The window says what to do instead, and the
+/// box still opens a Command ID.
+#[test]
+fn outside_a_checkout_the_empty_window_says_what_to_do_instead() {
+    static NEXT: AtomicU64 = AtomicU64::new(0);
+    let nowhere = std::env::temp_dir().join(format!(
+        "retrace-no-checkout-{}-{}",
+        std::process::id(),
+        NEXT.fetch_add(1, Ordering::Relaxed),
+    ));
+    std::fs::create_dir_all(&nowhere).unwrap();
+    let mut h = empty_window_harness(nowhere.clone(), None);
+    settle(&mut h);
+    h.get_by_label_contains("no Buck checkout here");
+    assert!(
+        h.query_by_label("commands run in this checkout").is_none(),
+        "there is no checkout, and no commands to say anything of"
+    );
+
+    let id = "8f1c0e2a-4b77-4a2c-9e31-2d5f0a6c1b83";
+    let input = h.get_by_role(egui::accesskit::Role::TextInput);
+    input.focus();
+    input.type_text(id);
+    settle(&mut h);
+    h.key_press(egui::Key::Enter);
+    settle(&mut h);
+    std::fs::remove_dir_all(&nowhere).unwrap();
+    assert!(matches!(
+        h.state_mut().req.take(),
+        Some(gui::open::Request::Ingest(retrace::ingest::Source::TraceId(typed), _)) if typed == id
+    ));
+}
+
+/// A harness over a build that came from `checkout`, with the command list open over it, as
+/// Open → Commands… leaves it.
+fn commands_popup_harness(checkout: &DemoCheckout) -> egui_kittest::Harness<'static, gui::Ready> {
+    let mut app = ready();
+    // the list is of the checkout the build on screen came from
+    Arc::get_mut(&mut app.tr)
+        .expect("fixture trace is uniquely owned")
+        .path = checkout
+        .root
+        .join("demo-trace.json")
+        .to_string_lossy()
+        .into_owned();
+    let mut h = harness(app);
+    // a blinking caret in the box would be in the picture on some runs and not on others
+    h.ctx
+        .all_styles_mut(|style| style.visuals.text_cursor.blink = false);
+    assert!(h.state().open.chooser.is_none());
+    h.get_by_role_and_label(egui::accesskit::Role::Button, "Open")
+        .click();
+    h.run();
+    h.get_by_label("Commands\u{2026}").click();
+    settle(&mut h);
+    assert!(
+        h.state().open.chooser.is_some(),
+        "the Commands item of the Open menu should open the list"
+    );
+    // the popup the menu opened goes by this machine's clock, and a picture needs a fixed one
+    h.state_mut().open.chooser = Some(gui::open::Chooser::at_utc(demo_now()));
+    settle(&mut h);
+    h
+}
+
+/// Open → Commands… lists the checkout's commands in a popup over the build on screen. Choosing
+/// one asks for it and closes the popup.
+#[test]
+fn the_open_menu_lists_this_checkouts_commands_over_the_build_on_screen() {
+    let checkout = DemoCheckout::new();
+    let mut h = commands_popup_harness(&checkout);
+    h.get_by_label(DEMO_TEST);
+    snapshot(&mut h, "commands_window");
+
+    h.get_by_label(DEMO_BUILD).click();
+    settle(&mut h);
+    match h.state_mut().open.req.take() {
+        Some(gui::open::Request::Ingest(retrace::ingest::Source::Path(path), root)) => {
+            assert_eq!(path, checkout.build);
+            assert_eq!(root, checkout.root);
+        }
+        _ => panic!("choosing a command in the list did not ask for its log"),
+    }
+    assert!(
+        h.state().open.chooser.is_none(),
+        "choosing a command should close the popup"
+    );
+}
+
+/// One file dialog at a time: while the window has one up, the popup's Trace file… waits.
+#[test]
+fn the_commands_popup_opens_no_file_dialog_while_another_is_up() {
+    let checkout = DemoCheckout::new();
+    let mut h = commands_popup_harness(&checkout);
+    let waits = |h: &egui_kittest::Harness<'_, gui::Ready>| {
+        h.get_by_role_and_label(egui::accesskit::Role::Button, "Trace file\u{2026}")
+            .accesskit_node()
+            .is_disabled()
+    };
+    assert!(!waits(&h));
+    // a dialog opened from the Open menu, still up: its sender is alive and has sent nothing
+    let (_dialog, picking) = std::sync::mpsc::channel();
+    h.state_mut().open.picking = Some(picking);
+    settle(&mut h);
+    assert!(
+        waits(&h),
+        "the popup should not open a second file dialog over the first"
+    );
+}
+
+/// Escape closes the popup and opens nothing.
+#[test]
+fn escape_closes_the_commands_popup_without_opening_anything() {
+    let checkout = DemoCheckout::new();
+    let mut h = commands_popup_harness(&checkout);
+    assert!(h.state().open.chooser.is_some());
+    h.key_press(egui::Key::Escape);
+    settle(&mut h);
+    assert!(h.state().open.chooser.is_none());
+    assert!(h.state().open.req.is_none());
+}
+
+/// A command with more targets than fit across the window is not cut short. Its row runs past the
+/// window's edge, where scrolling sideways reaches it.
+#[test]
+fn a_row_wider_than_the_window_runs_past_its_edge_instead_of_being_cut_short() {
+    let checkout = DemoCheckout::new();
+    let targets: Vec<String> = (0..12)
+        .map(|n| format!("fbcode//demo/a/long/path/to/package/number/{n}:target"))
+        .collect();
+    let args: Vec<&str> = ["buck2", "build"]
+        .into_iter()
+        .chain(targets.iter().map(String::as_str))
+        .collect();
+    retrace::ingest::testlog::invocation_only_log(
+        &checkout
+            .logs
+            .join("20261120-110000_build_3d4e5f60-7182-493a-a4b5-c6d7e8f9012a_events.pb"),
+        retrace::ingest::testlog::RUN_ID,
+        &retrace::ingest::testlog::Start {
+            args: &args,
+            working_dir: &checkout.root.to_string_lossy(),
+            at: std::time::SystemTime::now(),
+            user: Some("me"),
+        },
+    );
+    let mut h = empty_window_harness(checkout.root.clone(), None);
+    settle(&mut h);
+    let row = h.get_by_label_contains(&targets.join(" ")).rect();
+    assert!(
+        row.right() > 1100.0,
+        "a row with every target in it should be wider than the 1100-point window, not {row:?}"
+    );
+    assert_eq!(
+        h.get_by_label(DEMO_TEST).rect().right(),
+        row.right(),
+        "every row is as wide as the widest, so the columns line up"
+    );
+}
+
+/// Who ran a command is beside when it started, how long it took is beside how it ended, and
+/// the mode follows the target it was built in.
+#[test]
+fn the_columns_are_in_the_order_a_command_is_read_in() {
+    let checkout = DemoCheckout::new();
+    let mut h = empty_window_harness(checkout.root.clone(), None);
+    settle(&mut h);
+    let left = |title: &str| {
+        h.get_by_role_and_label(egui::accesskit::Role::Button, title)
+            .rect()
+            .left()
+    };
+    let titles = [
+        "Timestamp",
+        "User",
+        "Command",
+        "Outcome",
+        "Duration",
+        "Command ID",
+        "Target",
+        "Mode",
+        "Size",
+        "Started in",
+    ];
+    for pair in titles.windows(2) {
+        assert!(
+            left(pair[0]) < left(pair[1]),
+            "`{}` should be to the left of `{}`",
+            pair[0],
+            pair[1]
+        );
+    }
+}
+
+/// Logs that do not say who ran their commands, as those of an open-source build of buck2 do
+/// not, leave the table without the column for it.
+#[test]
+fn a_table_of_commands_that_do_not_say_who_ran_them_has_no_column_for_it() {
+    let checkout = DemoCheckout::run_by(None);
+    let mut h = empty_window_harness(checkout.root.clone(), None);
+    settle(&mut h);
+    h.get_by_label_contains("fbcode//demo:lib-unittest");
+    assert!(
+        h.query_by_role_and_label(egui::accesskit::Role::Button, "User")
+            .is_none(),
+        "no row has anything to put under the heading"
+    );
+    let left = |title: &str| {
+        h.get_by_role_and_label(egui::accesskit::Role::Button, title)
+            .rect()
+            .left()
+    };
+    assert!(
+        left("Command") - left("Timestamp") < 200.0,
+        "the column takes no room either: {} and {}",
+        left("Timestamp"),
+        left("Command")
+    );
+}
+
+/// The button beside the Command and Outcome headings opens a filter: a box to tick for each
+/// value the column has. A value whose box is not ticked is left out of the table, and the
+/// filter stays open while boxes are ticked.
+#[test]
+fn a_filter_on_a_heading_chooses_which_commands_are_listed() {
+    use egui::accesskit::Role;
+    let checkout = DemoCheckout::new();
+    let mut h = empty_window_harness(checkout.root.clone(), None);
+    settle(&mut h);
+    h.get_by_role_and_label(Role::Button, "Filter Outcome");
+    h.get_by_role_and_label(Role::Button, "Filter Command")
+        .click();
+    settle(&mut h);
+    h.get_by_label("build (1)");
+    h.get_by_label("test (1)").click();
+    settle(&mut h);
+    h.get_by_label(DEMO_BUILD);
+    assert!(
+        h.query_by_label(DEMO_TEST).is_none(),
+        "the test is left out once its box is not ticked"
+    );
+    h.get_by_role_and_label(Role::Button, "Filter Command: 1 left out");
+    h.get_by_label("test (1)");
+    h.event(egui::Event::PointerGone);
+    settle(&mut h);
+    snapshot(&mut h, "empty_window_filter");
+
+    h.get_by_label("build (1)").click();
+    settle(&mut h);
+    assert!(h.query_by_label(DEMO_BUILD).is_none());
+    h.get_by_label("the filters on the headings leave out all 2 commands");
+    h.get_by_role_and_label(Role::Button, "Timestamp");
+    h.get_by_role_and_label(Role::Button, "Filter Command: 2 left out");
+
+    h.get_by_role_and_label(Role::Button, "Show all").click();
+    settle(&mut h);
+    h.get_by_label(DEMO_BUILD);
+    h.get_by_label(DEMO_TEST);
+    h.get_by_role_and_label(Role::Button, "Filter Command");
+
+    h.get_by_label("build (1)").click();
+    h.get_by_label("test (1)").click();
+    settle(&mut h);
+    h.get_by_role_and_label(Role::Button, "Clear filters")
+        .click();
+    settle(&mut h);
+    h.get_by_label(DEMO_BUILD);
+    h.get_by_label(DEMO_TEST);
+}
+
+/// The steps of the path buck2 reported are a table: each column has a heading, and a click on
+/// a heading puts the steps in that column's order.
+#[test]
+fn the_reported_critical_path_is_a_table_that_a_heading_puts_in_order() {
+    use egui::accesskit::Role;
+    let mut app = ready();
+    Arc::get_mut(&mut app.tr)
+        .expect("fixture trace is uniquely owned")
+        .runs[0]
+        .command_profile = Some(command_profile_example());
+    app.command_view = gui::command_ui::State::new(&app.tr, app.run_id.as_deref());
+    app.gstate = gui::GState::Absent;
+    let mut h = harness(app);
+    h.get_by_role_and_label(Role::Button, "Critical path")
+        .click();
+    h.run();
+    for title in ["Step", "Start", "Weight", "Could save", "Kind", "What"] {
+        h.get_by_role_and_label(Role::Button, title);
+    }
+    let steps = [
+        "buckd_command_init",
+        "fb4a analysis",
+        "fb4a cached artifacts",
+    ];
+    let tops = |h: &egui_kittest::Harness<'_, gui::Ready>| {
+        steps.map(|step| h.get_by_label(step).rect().top())
+    };
+    let [first, second, third] = tops(&h);
+    assert!(
+        first < second && second < third,
+        "the steps are in the path's order to begin with"
+    );
+    h.get_by_role_and_label(Role::Button, "Weight").click();
+    h.run();
+    let [light, middling, heavy] = tops(&h);
+    assert!(
+        heavy < middling && middling < light,
+        "a click on Weight puts the heaviest step first"
+    );
+    h.get_by_role_and_label(Role::Button, "Weight").click();
+    h.run();
+    let [light, middling, heavy] = tops(&h);
+    assert!(
+        light < middling && middling < heavy,
+        "a second click turns the order round"
+    );
+    h.get_by_role_and_label(Role::Button, "Weight").click();
+    h.event(egui::Event::PointerGone);
+    h.run();
+    snapshot(&mut h, "reported_path_table");
+}
+
+/// A click on a heading puts the table in that column's order, and a second click turns the
+/// order round.
+#[test]
+fn a_click_on_a_heading_reorders_the_table() {
+    let checkout = DemoCheckout::new();
+    let mut h = empty_window_harness(checkout.root.clone(), None);
+    settle(&mut h);
+    let build_is_first = |h: &egui_kittest::Harness<'_, EmptyWindow>| {
+        h.get_by_label(DEMO_BUILD).rect().top() < h.get_by_label(DEMO_TEST).rect().top()
+    };
+    assert!(
+        !build_is_first(&h),
+        "the newest command should be first to begin with"
+    );
+    h.get_by_role_and_label(egui::accesskit::Role::Button, "Size")
+        .click();
+    settle(&mut h);
+    assert!(
+        build_is_first(&h),
+        "the command with the largest log should be first"
+    );
+    h.get_by_role_and_label(egui::accesskit::Role::Button, "Size")
+        .click();
+    settle(&mut h);
+    assert!(
+        !build_is_first(&h),
+        "a second click should turn the order round"
+    );
+}
+
+/// The commands buck2 runs for its own housekeeping are left out of the list until the box asks
+/// for them.
+#[test]
+fn housekeeping_commands_are_listed_only_when_searched_for() {
+    let checkout = DemoCheckout::new();
+    checkout.run_later("clean-stale", "4e5f6071-8293-4a4b-b5c6-d7e8f9012a3b");
+    let mut h = empty_window_harness(checkout.root.clone(), None);
+    settle(&mut h);
+    h.get_by_label(DEMO_TEST);
+    assert!(h.query_by_label_contains("clean-stale").is_none());
+    let input = h.get_by_role(egui::accesskit::Role::TextInput);
+    input.focus();
+    input.type_text("stale");
+    settle(&mut h);
+    h.get_by_label_contains("clean-stale");
+}
+
+/// A checkout whose only logs are of buck2's own housekeeping has logs. The list says what they
+/// are and how to see them, not that there are none.
+#[test]
+fn a_checkout_with_nothing_but_housekeeping_says_so() {
+    let checkout = DemoCheckout::new();
+    std::fs::remove_file(&checkout.build).unwrap();
+    std::fs::remove_file(&checkout.test).unwrap();
+    checkout.run_later("clean-stale", "4e5f6071-8293-4a4b-b5c6-d7e8f9012a3b");
+    let mut h = empty_window_harness(checkout.root.clone(), None);
+    settle(&mut h);
+    h.get_by_label_contains("only buck2's own housekeeping so far");
+    assert!(h.query_by_label_contains("no local logs").is_none());
+
+    let input = h.get_by_role(egui::accesskit::Role::TextInput);
+    input.focus();
+    input.type_text("stale");
+    settle(&mut h);
+    h.get_by_label_contains("clean-stale, 4e5f6071");
+}
+
+/// The composition bar under the critical path zooms under the wheel as the strip of steps
+/// does, names a piece once it is wide enough to hold the name, and says on hover what the
+/// piece is made of.
+#[test]
+fn the_composition_bar_zooms_names_and_explains_its_pieces() {
+    // chain fixture: its critical path is 16% RE queue and 83% execution
+    let mut app = ready_over("chain");
+    app.panels.cp = true;
+    let mut h = harness(app);
+    h.run();
+    let bar = h
+        .get_by_label("Counter composition of the critical path")
+        .rect();
+    assert!(
+        h.state().cp_shares_view.vw.is_none(),
+        "the bar should start out with all of it in view"
+    );
+
+    let over_execution = egui::pos2(bar.left() + bar.width() * 0.6, bar.center().y);
+    h.event(egui::Event::PointerMoved(over_execution));
+    // a tooltip comes up a few frames after the pointer stops
+    h.run_steps(10);
+    h.get_by_label_contains("execution \u{2014} 4.9 ms, 83% of the bar");
+    // The fixture's log has no CPU time, so the hover says where the path's steps ran instead.
+    h.get_by_label_contains("8 steps ran on a remote worker: no CPU time is recorded for those");
+    h.get_by_label_contains("1 step ran on the build machine: no CPU time is recorded for it");
+    h.get_by_label_contains("wheel or pinch to zoom");
+
+    h.event(egui::Event::MouseWheel {
+        unit: egui::MouseWheelUnit::Point,
+        delta: egui::vec2(0.0, 600.0),
+        phase: egui::TouchPhase::Move,
+        modifiers: egui::Modifiers::NONE,
+    });
+    h.run_steps(10);
+    let zoomed = h
+        .state()
+        .cp_shares_view
+        .vw
+        .expect("the wheel over the bar should zoom it");
+    assert!(
+        zoomed < 5_850.0,
+        "the view should hold less than the whole 5.85 ms path, not {zoomed}"
+    );
+    snapshot(&mut h, "cp_shares_zoomed");
+}
+
+/// A directory laid out as the local cache is, with three commands in it. Removed when dropped.
+struct DemoCache {
+    dir: PathBuf,
+}
+
+const CACHED_BUILD: &str = "8f1c0e2a-4b77-4a2c-9e31-2d5f0a6c1b83";
+const CACHED_TEST: &str = "9a2d1f3b-5c88-4b3d-8f42-3e6a1b7d2c94";
+const CACHED_OLD: &str = "3d4e5f60-7182-493a-a4b5-c6d7e8f9012a";
+
+impl DemoCache {
+    fn new() -> Self {
+        static NEXT: AtomicU64 = AtomicU64::new(0);
+        let dir = std::env::temp_dir().join(format!(
+            "retrace-demo-cache-{}-{}",
+            std::process::id(),
+            NEXT.fetch_add(1, Ordering::Relaxed),
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let cache = Self { dir };
+        // sizes, and times fixed against `demo_now`, so the popup draws the same on every run
+        let day = 24 * 3600;
+        cache.command(
+            CACHED_BUILD,
+            // as in real traces: the program by its path, and options before the subcommand
+            Some(&[
+                "/usr/local/bin/buck2",
+                "--agent-context",
+                "reason=demo",
+                "build",
+                "--show-output",
+                "@fbcode//mode/opt",
+                "fbcode//demo:lib",
+            ]),
+            3 << 20,
+            2 * 3600,
+        );
+        cache.command(
+            CACHED_TEST,
+            Some(&["buck2", "test", "fbcode//demo:lib-unittest"]),
+            200 << 10,
+            3 * day,
+        );
+        cache.command(CACHED_OLD, None, 9 << 20, 60 * day);
+        cache
+    }
+
+    /// A command of `bytes` bytes in all, last written `age` seconds before [`demo_now`].
+    fn command(&self, id: &str, args: Option<&[&str]>, bytes: usize, age: u64) {
+        let header = match args {
+            Some(args) => {
+                // none of the arguments needs escaping
+                let argv: Vec<String> = args.iter().map(|arg| format!("\"{arg}\"")).collect();
+                format!(
+                    "[\n{{\"args\":{{\"argv\":[{}],\"run\":\"{id}\"}},\"name\":\"run_start\"}},\n",
+                    argv.join(",")
+                )
+            }
+            None => "not a trace\n".to_owned(),
+        };
+        let trace = format!("{header}{}", " ".repeat(bytes / 2 - header.len()));
+        for (name, contents) in [
+            ("-trace.json", trace.into_bytes()),
+            ("-graph.json", vec![b' '; bytes / 2 - 64]),
+            ("-ingest-cache.json", vec![b' '; 64]),
+            ("-ingest.lock", Vec::new()),
+        ] {
+            let path = self.dir.join(format!("{id}{name}"));
+            std::fs::write(&path, contents).unwrap();
+            std::fs::OpenOptions::new()
+                .write(true)
+                .open(path)
+                .unwrap()
+                .set_modified(demo_now() - Duration::from_secs(age))
+                .unwrap();
+        }
+    }
+
+    fn has(&self, id: &str) -> bool {
+        self.dir.join(format!("{id}-trace.json")).exists()
+    }
+}
+
+impl Drop for DemoCache {
+    fn drop(&mut self) {
+        std::fs::remove_dir_all(&self.dir).ok();
+    }
+}
+
+/// A harness over a build with the Local cache popup open over it on `cache`, as Open → Local
+/// cache… leaves it.
+fn local_cache_harness(cache: &DemoCache) -> egui_kittest::Harness<'static, gui::Ready> {
+    let mut app = ready();
+    app.open.cache_dir = Some(cache.dir.clone());
+    let mut h = harness(app);
+    assert!(h.state().open.cache.is_none());
+    h.get_by_role_and_label(egui::accesskit::Role::Button, "Open")
+        .click();
+    h.run();
+    h.get_by_label("Local cache\u{2026}").click();
+    // the popup has a worker thread list the cache, and asks for frames until that is in
+    settle(&mut h);
+    assert!(
+        h.state().open.cache.is_some(),
+        "the Local cache item of the Open menu should open the popup"
+    );
+    // the popup the menu opened tells ages by this machine's clock, and a picture needs a fixed one
+    h.state_mut().open.cache = Some(gui::cache_ui::CacheView::open_at(
+        cache.dir.clone(),
+        Some(demo_now()),
+    ));
+    settle(&mut h);
+    h
+}
+
+/// Open → Local cache… lists what the cache holds, largest first, and Remove takes one command
+/// out of it.
+#[test]
+fn the_local_cache_popup_lists_the_cache_and_removes_a_command() {
+    let cache = DemoCache::new();
+    let mut h = local_cache_harness(&cache);
+    h.get_by_label("12.2 MiB in 3 commands");
+    h.get_by_label("build fbcode//demo:lib");
+    h.get_by_label("command line not recorded");
+    // the pointer is drawn where the menu item was clicked, which is on top of the list
+    h.event(egui::Event::PointerMoved(egui::pos2(700.0, 300.0)));
+    h.run();
+    snapshot(&mut h, "local_cache");
+
+    h.get_by_label(&format!("Remove {CACHED_OLD}")).click();
+    settle(&mut h);
+    assert!(!cache.has(CACHED_OLD), "the command's files should be gone");
+    assert!(cache.has(CACHED_BUILD) && cache.has(CACHED_TEST));
+    h.get_by_label("3.2 MiB in 2 commands");
+    h.get_by_label_contains("9.0 MiB");
+
+    // Another retrace can take a command out of the cache while the popup still lists it.
+    for file in [
+        "-trace.json",
+        "-graph.json",
+        "-ingest-cache.json",
+        "-ingest.lock",
+    ] {
+        std::fs::remove_file(cache.dir.join(format!("{CACHED_TEST}{file}"))).unwrap();
+    }
+    h.get_by_label(&format!("Remove {CACHED_TEST}")).click();
+    settle(&mut h);
+    h.get_by_label(&format!("{CACHED_TEST} was no longer in the cache."));
+    h.get_by_label("3.0 MiB in 1 command");
+
+    h.key_press(egui::Key::Escape);
+    h.run();
+    assert!(
+        h.state().open.cache.is_none(),
+        "Escape should close the popup"
+    );
+}
+
+/// A command that a retrace window has open cannot be removed, one at a time or all at once.
+#[test]
+fn the_local_cache_popup_leaves_a_command_that_is_open_alone() {
+    let cache = DemoCache::new();
+    // what a window holds while the command is on screen
+    let on_screen =
+        std::fs::File::create(cache.dir.join(format!("{CACHED_BUILD}-view.lock"))).unwrap();
+    on_screen.lock_shared().unwrap();
+    let mut h = local_cache_harness(&cache);
+    assert!(
+        h.get_by_label(&format!("Remove {CACHED_BUILD}"))
+            .accesskit_node()
+            .is_disabled(),
+        "a command in use should have no Remove to click"
+    );
+
+    h.get_by_label("Remove all\u{2026}").click();
+    h.run();
+    assert!(
+        cache.has(CACHED_TEST) && cache.has(CACHED_OLD),
+        "Remove all should ask before it removes anything"
+    );
+    h.get_by_label_contains("Remove all 2 commands that are not in use");
+    h.get_by_label("Remove them").click();
+    settle(&mut h);
+    assert!(!cache.has(CACHED_TEST) && !cache.has(CACHED_OLD));
+    assert!(cache.has(CACHED_BUILD), "the command in use should stay");
+    h.get_by_label("3.0 MiB in 1 command");
+    drop(on_screen);
+}
+
+/// While another retrace is removing from the cache, the popup cannot list it. It says that it
+/// is reading, goes on drawing, and starts nothing else; once the cache is free it lists it.
+#[test]
+fn the_local_cache_popup_does_not_stand_still_while_the_cache_is_busy() {
+    let cache = DemoCache::new();
+    // what a retrace holds for as long as it removes from the cache
+    let busy = std::fs::File::options()
+        .read(true)
+        .write(true)
+        .create(true)
+        .truncate(false)
+        .open(cache.dir.join("retrace-cache.lock"))
+        .unwrap();
+    busy.lock().unwrap();
+
+    let mut h = harness(ready());
+    h.state_mut().open.cache = Some(gui::cache_ui::CacheView::open_at(
+        cache.dir.clone(),
+        Some(demo_now()),
+    ));
+    // the listing cannot finish, and each of these frames is drawn all the same
+    for _ in 0..5 {
+        h.step();
+    }
+    h.get_by_label("Reading the cache\u{2026}");
+    assert!(
+        h.get_by_role_and_label(egui::accesskit::Role::Button, "Refresh")
+            .accesskit_node()
+            .is_disabled(),
+        "nothing else should be started while a job is under way"
+    );
+
+    busy.unlock().unwrap();
+    settle(&mut h);
+    h.get_by_label("12.2 MiB in 3 commands");
+    assert!(
+        !h.get_by_role_and_label(egui::accesskit::Role::Button, "Refresh")
+            .accesskit_node()
+            .is_disabled()
+    );
 }

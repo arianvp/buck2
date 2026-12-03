@@ -163,6 +163,9 @@ async def buck_fixture(  # noqa C901 : "too complex"
     keep_temp = os.environ.get("BUCK_E2E_KEEP_TEMP") == "1"
 
     env["BUCK2_TEST_SKIP_DEFAULT_EXTERNAL_CONFIG"] = "true"
+    # Isolated settings defaults with no home settings and no rollout cache.
+    # The previous home override below stays until the version bump.
+    env["BUCK2_TEST_E2E_DEFAULTS"] = "true"
 
     # Because we may change the working directory, create an absolute path to the test data srcs if
     # the exist and make it available in a different envvar. This is used by golden tests
@@ -231,6 +234,7 @@ async def buck_fixture(  # noqa C901 : "too complex"
             extra_config_lines.append("[buildfile]\nextra_for_test = TARGETS.test\n")
 
         else:
+            (base_dir / ".buckroot").touch()
             if marker.data_dir is not None:
                 src = Path(os.environ["TEST_REPO_DATA"], marker.data_dir)
                 _copytree(src, project_dir)

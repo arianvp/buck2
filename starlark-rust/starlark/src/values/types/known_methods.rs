@@ -21,36 +21,31 @@ use std::sync::LazyLock;
 use dupe::Dupe;
 use hashbrown::HashMap;
 
+use crate::environment::NativeMethod;
 use crate::eval::Arguments;
 use crate::eval::Evaluator;
 use crate::pagable::StarlarkDeserialize;
 use crate::pagable::StarlarkDeserializeContext;
 use crate::pagable::StarlarkSerialize;
 use crate::pagable::StarlarkSerializeContext;
-use crate::values::HeapEdge;
 use crate::values::StarlarkType;
 use crate::values::StarlarkValue;
 use crate::values::Value;
-use crate::values::ValueTyped;
 use crate::values::dict::value::FrozenDict;
 use crate::values::function::NativeMethFn;
-use crate::values::function::NativeMethod;
 use crate::values::layout::vtable::AValueVTable;
 use crate::values::list::value::FrozenList;
 use crate::values::set::value::FrozenSet;
 use crate::values::string::StarlarkStr;
 
 /// A method and the table that declares it.
-///
-/// The method is a `static`, so it is immortal and is brought to the brand of the heap in use
-/// through [`HeapEdge::immortal`].
 #[derive(Clone, Copy)]
 pub(crate) struct KnownMethod {
     /// The address of the table of the type the method is defined by. A receiver whose vtable
     /// names the same table has this method under this name.
     type_members: usize,
     /// The method.
-    method: ValueTyped<'static, NativeMethod>,
+    method: &'static NativeMethod,
     /// Copied here from `method` to faster invocation (one fewer deref).
     imp: NativeMethFn,
 }
@@ -63,7 +58,7 @@ impl Dupe for KnownMethod {}
 // `get_known_method` on deserialize.
 impl StarlarkSerialize for KnownMethod {
     fn starlark_serialize(&self, ctx: &mut dyn StarlarkSerializeContext) -> crate::Result<()> {
-        self.method.as_ref().name.to_owned().starlark_serialize(ctx)
+        self.method.name.to_owned().starlark_serialize(ctx)
     }
 }
 
@@ -93,8 +88,8 @@ impl KnownMethod {
     }
 
     #[inline]
-    pub(crate) fn to_value<'v>(&self) -> Value<'v> {
-        HeapEdge::immortal().rebrand(self.method).to_value()
+    pub(crate) fn method(&self) -> &'static NativeMethod {
+        self.method
     }
 
     #[inline]
@@ -124,12 +119,12 @@ impl KnownMethods {
             let mut has_at_least_one_method = false;
             for member in table.members() {
                 // Take methods, ignore attributes.
-                if let Some(method) = ValueTyped::<NativeMethod>::new(member.value()) {
+                if let Some(method) = member.as_method() {
                     // First wins, e. g. `list.clear` is hit, and `dict.clear` is miss.
                     methods.entry(member.name()).or_insert(KnownMethod {
                         type_members: ptr::from_ref(table).addr(),
                         method,
-                        imp: method.as_ref().function,
+                        imp: method.function,
                     });
                     has_at_least_one_method = true;
                 }

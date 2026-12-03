@@ -51,33 +51,41 @@ pub use crate::pagable::StaticHeapEntry;
 pub use crate::pagable::StaticValueEntry;
 // Re-exports for error types.
 pub use crate::pagable::error::PagableError;
-// Re-exports for vtable registration macro.
-pub use crate::pagable::vtable_register::VtableRegistered;
-#[cfg(feature = "pagable")]
-pub use crate::pagable::vtable_registry::DeserTypeId;
-#[cfg(feature = "pagable")]
-pub use crate::pagable::vtable_registry::VTableRegistryEntry;
-// Re-exports for TyStarlarkValue registration macro.
-pub use crate::typing::starlark_value::HasTyVTable;
-pub use crate::typing::starlark_value::TyStarlarkValueVTable;
-pub use crate::typing::starlark_value::TyStarlarkValueVTableGet;
-pub use crate::typing::starlark_value::TyStarlarkValueVTableStaticEntry;
-pub use crate::values::layout::avalues::array::AValueAnyArray;
-pub use crate::values::layout::avalues::simple::AValueFrozen;
-pub use crate::values::layout::vtable::AValueVTable;
+pub use crate::values::function::NativeConstructor;
+pub use crate::values::function::NativeConstructorSink;
 pub use crate::values::types::none::NoneType;
 // Re-export for declare_starlark_value_as_type!.
 pub use crate::values::types::starlark_value_as_type::StarlarkValueAsType;
 // Re-export for TypeMatcher pagable typetag registration macro.
 pub use crate::values::typing::type_compiled::matcher::TypeMatcherDyn;
 
+/// Sets the constructor of the type that `T` names as a function: the initializer of the
+/// static heap that holds the one function value every `Globals` shares.
+pub fn set_constructor<T: crate::values::starlark_value_as_type::NamesStarlarkType>(
+    globals: &mut crate::environment::GlobalsBuilder,
+) {
+    use crate::values::StarlarkType;
+    let parts = T::Type::CONSTRUCTOR
+        .expect("a type whose symbol is its constructor has one")
+        .parts();
+    globals.set_function(
+        parts.name,
+        parts.components,
+        parts.signature,
+        Some(as_type::<T>()),
+        parts.ty,
+        parts.special_builtin_function,
+        parts.function,
+    );
+}
+
 /// What `as_type = T` on a native function says: the type that `T` names, and its
 /// documentation.
 pub fn as_type<T: crate::values::starlark_value_as_type::NamesStarlarkType>()
 -> (crate::typing::Ty, crate::docs::DocType) {
-    use crate::values::StarlarkType;
+    use crate::values::StarlarkTypeExpr;
     (
-        T::Type::get_type_starlark_repr(),
+        T::Type::starlark_type_repr(),
         crate::docs::DocType::from_starlark_type::<T::Type>(),
     )
 }

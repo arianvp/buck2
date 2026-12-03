@@ -30,19 +30,19 @@ mod tests;
 use std::iter;
 
 use allocative::Allocative;
+use itertools::Itertools;
 use pagable::Pagable;
 pub use parse::DocStringKind;
 use starlark_map::small_map::SmallMap;
 
 use crate as starlark;
-use crate::environment::common_documentation;
+use crate::environment::ErasedMemberTableRef;
 pub use crate::eval::runtime::params::display::FmtParam;
 use crate::eval::runtime::params::display::iter_fmt_param_spec;
 use crate::typing::Ty;
 use crate::values::StarlarkType;
 use crate::values::StarlarkValue;
 use crate::values::Trace;
-use crate::values::Value;
 
 /// The documentation provided by a user for a specific module, object, function, etc.
 #[derive(Debug, Clone, PartialEq, Trace, Default, Allocative, Pagable)]
@@ -236,35 +236,39 @@ impl DocType {
 
     /// The documentation of the type `T`: its methods and attributes.
     pub fn from_starlark_type<T: StarlarkType<'static>>() -> DocType {
-        let ty = T::get_type_starlark_repr();
-        match T::MEMBERS {
-            Some(members) => members.table().documentation(ty),
-            None => DocType {
-                docs: None,
-                members: SmallMap::new(),
-                ty,
-                constructor: None,
-            },
+        Self::of_type(
+            T::DOCS,
+            T::MEMBERS.map(|members| members.erased()),
+            T::starlark_type_repr(),
+        )
+    }
+
+    /// The documentation of the type `ty`, which is documented by `docstring` and has
+    /// `members`.
+    pub(crate) fn of_type(
+        docstring: Option<&'static str>,
+        members: Option<ErasedMemberTableRef>,
+        ty: Ty,
+    ) -> DocType {
+        match members {
+            Some(members) => members.table().documentation(docstring, ty),
+            None => DocType::of_members(docstring, [], ty),
         }
     }
 
-    /// The documentation of a type `ty` whose members are `members`, each a method before it
-    /// is bound or an attribute before it is read, and whose module of methods is documented
-    /// by `docstring`.
-    pub(crate) fn of_members<'a, 'v>(
+    /// The documentation of a type `ty` that is documented by `docstring` and whose members
+    /// are `members`, by name.
+    pub(crate) fn of_members<'a>(
         docstring: Option<&str>,
-        members: impl IntoIterator<Item = (&'a str, Value<'v>)>,
+        members: impl IntoIterator<Item = (&'a str, DocMember)>,
         ty: Ty,
     ) -> DocType {
-        let (docs, members) = common_documentation(docstring, members);
         DocType {
-            docs,
+            docs: docstring.and_then(|ds| DocString::from_docstring(DocStringKind::Rust, ds)),
             members: members
-                .filter_map(|(n, item)| {
-                    // This is only `None` if the item is a module, but types shouldn't really have
-                    // modules in them anyway, so that seems ok
-                    Some((n, item.try_as_member_with_collapsed_object().ok()?))
-                })
+                .into_iter()
+                .map(|(name, member)| (name.to_owned(), member))
+                .sorted_by(|(l, _), (r, _)| Ord::cmp(l, r))
                 .collect(),
             ty,
             constructor: None,

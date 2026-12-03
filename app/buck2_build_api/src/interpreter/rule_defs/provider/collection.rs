@@ -29,7 +29,6 @@ use serde::Serialize;
 use serde::Serializer;
 use starlark::any::ProvidesStaticType;
 use starlark::environment::GlobalsBuilder;
-use starlark::environment::MethodsBuilder;
 use starlark::pagable::SmallMapKeyDeserialize;
 use starlark::pagable::StarlarkDeserialize;
 use starlark::pagable::StarlarkDeserializeContext;
@@ -396,17 +395,7 @@ impl ProviderCollection<'static> {
 /// ....
 /// collection.get(FooInfo) # None if absent, a FooInfo instance if present
 /// ```
-#[starlark_module]
-fn provider_collection_methods(builder: &mut MethodsBuilder) {
-    fn get<'v>(
-        this: &ProviderCollection<'v>,
-        index: &'v dyn ProviderCallableLike,
-    ) -> starlark::Result<NoneOr<ValueOf<'v, StarlarkProvider>>> {
-        Ok(this.get(index)?)
-    }
-}
-
-#[starlark_value(type = "ProviderCollection", frozen_vtable, alloc = by_hand, methods = provider_collection_methods)]
+#[starlark_value(type = "ProviderCollection", alloc = by_hand)]
 impl<'v> StarlarkValue<'v> for ProviderCollection<'v> {
     fn at(this: &Self, index: &'v dyn ProviderCallableLike) -> starlark::Result<Value<'v>> {
         Ok(this.require(index)?)
@@ -414,6 +403,14 @@ impl<'v> StarlarkValue<'v> for ProviderCollection<'v> {
 
     fn is_in(this: &Self, other: &'v dyn ProviderCallableLike) -> starlark::Result<bool> {
         Ok(this.has(other)?)
+    }
+
+    #[starlark(method)]
+    fn get(
+        this: &ProviderCollection<'v>,
+        index: &'v dyn ProviderCallableLike,
+    ) -> starlark::Result<NoneOr<ValueOf<'v, StarlarkProvider>>> {
+        Ok(this.get(index)?)
     }
 }
 
@@ -539,13 +536,6 @@ impl FrozenProviderCollectionValue {
         self.as_ref().add_heap_ref(heap)
     }
 
-    pub fn add_frozen_heap_ref<'v>(
-        &self,
-        heap: FrozenHeap<'v>,
-    ) -> FrozenValueTyped<'v, ProviderCollection<'v>> {
-        self.as_ref().add_frozen_heap_ref(heap)
-    }
-
     pub fn lookup_inner<'f>(
         &'f self,
         label: &ConfiguredProvidersLabel,
@@ -604,13 +594,6 @@ impl<'f> FrozenProviderCollectionValueRef<'f> {
 
     pub fn add_heap_ref<'v>(self, heap: Heap<'v>) -> FrozenValueTyped<'v, ProviderCollection<'v>> {
         self.inner.add_to_heap(heap)
-    }
-
-    pub fn add_frozen_heap_ref<'v>(
-        self,
-        heap: FrozenHeap<'v>,
-    ) -> FrozenValueTyped<'v, ProviderCollection<'v>> {
-        self.inner.add_to_frozen_heap(heap)
     }
 
     pub fn lookup_inner(

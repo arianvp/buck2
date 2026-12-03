@@ -113,11 +113,51 @@ class K2JvmAbiCommandLineProcessor : CommandLineProcessor {
 
     val UNCOMPUTED_APPLIER_SEVERITY_OPTION: CliOption = CliOption(
         "uncomputedApplierSeverity",
-        "info|warning",
+        "info|warning|error",
         "Severity for KOSABI_UNCOMPUTED_APPLIER diagnostics. Default is info: the lines " +
-            "stay out of build output. `warning` surfaces them for diagnostic builds " +
-            "whose stderr is parsed; never pass it on real builds, where `-Werror` " +
-            "would fail the compile.",
+            "stay out of build output. `error` is for diagnostic builds whose stderr is " +
+            "parsed: the warning level does not surface lines through buck on success, " +
+            "so the driver fails the diagnostic compile iff an applier is uncomputed. " +
+            "Never pass either on real builds.",
+        false,
+    )
+
+    val STAND_IN_SOURCES_OPTION: CliOption = CliOption(
+        "standInSources",
+        "<path>",
+        "A text file listing absolute paths of Kotlin and Java source files, one per line, that " +
+            "stand in for the ABI of a dependency. They are resolved with the module's sources, " +
+            "and their kept inline bodies are inlined into the module's kept bodies, but nothing " +
+            "from them is emitted or validated.",
+        false,
+    )
+
+    val LAZY_STAND_INS_OPTION: CliOption = CliOption(
+        "lazyStandIns",
+        "true|false",
+        "Experimental. Resolve the implicit types and bodies of the stand-in sources only for the " +
+            "stand-in files that the module needs whole: those declaring a kept inline body the " +
+            "module inlines, or a supertype of a class of the module. Other implicit types are " +
+            "resolved when the module reads them.",
+        false,
+    )
+
+    val STAND_IN_CLASSES_DIR_OPTION: CliOption = CliOption(
+        "standInClassesDir",
+        "<path>",
+        "Write the ABI classes of the Kotlin stand-in sources to this directory instead of " +
+            "dropping them.",
+        false,
+    )
+
+    val DRAFT_OPTION: CliOption = CliOption(
+        "draft",
+        "true|false",
+        "Write a draft ABI that consumers can resolve signatures against, even when the module's " +
+            "dependencies are missing from the classpath: unresolved types and kept bodies that " +
+            "name stub-only classes are reported as warnings, unresolved types are written as " +
+            "`error.NonExistentClass` (and a placeholder class of that name is written), and an " +
+            "inline function whose body cannot be kept gets a throwing body. Default is false.",
         false,
     )
   }
@@ -139,6 +179,10 @@ class K2JvmAbiCommandLineProcessor : CommandLineProcessor {
         KEPT_BODY_STUB_CHECK_OPTION,
         PRESERVE_DECLARATION_ORDER_OPTION,
         UNCOMPUTED_APPLIER_SEVERITY_OPTION,
+        STAND_IN_SOURCES_OPTION,
+        STAND_IN_CLASSES_DIR_OPTION,
+        LAZY_STAND_INS_OPTION,
+        DRAFT_OPTION,
     )
 
   override fun processOption(
@@ -173,13 +217,20 @@ class K2JvmAbiCommandLineProcessor : CommandLineProcessor {
           configuration.put(K2JvmAbiConfigurationKeys.PRESERVE_DECLARATION_ORDER, value != "false")
       UNCOMPUTED_APPLIER_SEVERITY_OPTION -> {
         val severity = value.lowercase()
-        if (severity != "info" && severity != "warning") {
+        if (severity != "info" && severity != "warning" && severity != "error") {
           throw CliOptionProcessingException(
-              "Unknown uncomputedApplierSeverity: $value (expected info|warning)",
+              "Unknown uncomputedApplierSeverity: $value (expected info|warning|error)",
           )
         }
         configuration.put(K2JvmAbiConfigurationKeys.UNCOMPUTED_APPLIER_SEVERITY, severity)
       }
+      STAND_IN_SOURCES_OPTION ->
+          configuration.put(K2JvmAbiConfigurationKeys.STAND_IN_SOURCES, value)
+      LAZY_STAND_INS_OPTION ->
+          configuration.put(K2JvmAbiConfigurationKeys.LAZY_STAND_INS, value.toBoolean())
+      STAND_IN_CLASSES_DIR_OPTION ->
+          configuration.put(K2JvmAbiConfigurationKeys.STAND_IN_CLASSES_DIR, value)
+      DRAFT_OPTION -> configuration.put(K2JvmAbiConfigurationKeys.DRAFT, value == "true")
       else -> throw CliOptionProcessingException("Unknown option: ${option.optionName}")
     }
   }

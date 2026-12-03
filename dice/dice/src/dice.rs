@@ -19,6 +19,7 @@ use dice_core::Version;
 use dupe::Dupe;
 use pagable::StorageContext;
 use pagable::storage::handle::PagableStorageHandle;
+use pagable::storage::traits::PageOutRoot;
 use parking_lot::RwLock;
 
 use crate::DiceTransactionUpdater;
@@ -42,9 +43,10 @@ use crate::storage::ReclaimOptions;
 use crate::updater::TransactionUpdater;
 
 /// Cancellation check for [`Dice::page_out_cancellable`]: returns `true` when the
-/// in-progress page-out should stop promptly. Polled per key, so it must be cheap
-/// and lock-free. A capture-free `fn`, so it needs no allocation and is `Copy`ed
-/// into each page-out worker.
+/// in-progress page-out should stop promptly. Polled before each row the page-out
+/// writes, so it must be cheap and lock-free, and once it returns `true` it must
+/// keep returning `true` until the page-out returns. A capture-free `fn`, so it
+/// needs no allocation and is `Copy`ed into each page-out worker.
 pub type PageOutCancel = fn() -> bool;
 
 /// How soon after a version's computations stop making progress they are first checked for
@@ -347,6 +349,13 @@ impl Dice {
             .and_then(|storage| storage.on_disk_size_bytes())
     }
 
+    /// How many reads of the fields that paged-in values keep in storage have failed so far.
+    pub(crate) fn failed_deferred_reads(&self) -> u64 {
+        self.pagable_storage
+            .as_ref()
+            .map_or(0, DiceStorage::failed_deferred_reads)
+    }
+
     /// Storage-owned context used by serializer-specific paging telemetry.
     #[doc(hidden)]
     pub fn pagable_storage_context(&self) -> Option<&StorageContext> {
@@ -484,20 +493,27 @@ impl Dice {
     /// No-op if `DiceStorage` was not configured on the builder.
     pub async fn page_out(self: &StdArc<Self>) -> anyhow::Result<()> {
         // Never cancelled.
-        self.page_out_cancellable(|| false).await
+        self.page_out_cancellable(|| false, Vec::new()).await
     }
 
     /// Like [`Dice::page_out`], but stops promptly once `cancelled` returns true
-    /// (checked per key), leaving a partially paged-out graph (a valid state —
+    /// (checked before each row it writes), leaving a partially paged-out graph (a valid state —
     /// paged-out values hydrate back on demand). Used by automatic idle page-out
     /// so it can yield promptly when a new command starts.
     ///
     /// Returns no count. Evictions are applied asynchronously on the state
     /// thread and are not all done when this returns, so read
     /// [`Dice::paged_out_node_total`] once the queue has drained instead.
+    ///
+    /// `roots` are values that are not the graph's, for this page-out to write with it: each
+    /// as a row of its own, sharing with the graph's values the rows of what they hold in
+    /// common. A root is told its row's key once the row has committed. One that is not
+    /// written, because the page-out was cancelled or failed first or because there is no
+    /// storage, is dropped untold.
     pub async fn page_out_cancellable(
         self: &StdArc<Self>,
         cancelled: PageOutCancel,
+        roots: Vec<Box<dyn PageOutRoot>>,
     ) -> anyhow::Result<()> {
         if !self.no_computation_running().await {
             // A command can race in and start computing even after the caller
@@ -518,7 +534,7 @@ impl Dice {
         };
         let keys = self.state_handle.keys_to_page_out().await;
         storage
-            .page_out(keys, &self.key_index, &self.state_handle, cancelled)
+            .page_out(keys, &self.key_index, &self.state_handle, cancelled, roots)
             .await
     }
 

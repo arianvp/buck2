@@ -18,98 +18,118 @@
 //! The methods and attributes of a type as static data.
 
 use std::cell::UnsafeCell;
+use std::marker::PhantomData;
 use std::ptr::NonNull;
+use std::sync::OnceLock;
 
+use derivative::Derivative;
 use dupe::Dupe;
 use starlark_map::Hashed;
 use starlark_map::StarlarkHashValue;
 
 use crate::__derive_refs::components::NativeCallableComponents;
+use crate::any::ProvidesStaticType;
 use crate::collections::symbol::symbol::Symbol;
 use crate::collections::symbol::symbol::name_head;
+use crate::docs::DocMember;
+use crate::docs::DocProperty;
+use crate::docs::DocString;
+use crate::docs::DocStringKind;
 use crate::docs::DocType;
 use crate::eval::Arguments;
 use crate::eval::Evaluator;
+use crate::eval::runtime::cheap_call_stack::FrameFunction;
 use crate::eval::runtime::frame_span::FrameSpan;
-use crate::pagable::StaticValueRegistered;
 use crate::typing::Ty;
-use crate::values::AllocStaticSimple;
-use crate::values::FrozenValueTyped;
 use crate::values::Heap;
-use crate::values::HeapEdge;
 use crate::values::Value;
 use crate::values::function::BoundMethod;
-use crate::values::function::NativeAttribute;
 use crate::values::function::NativeMethFn;
-use crate::values::function::NativeMethod;
+use crate::values::type_expr::Accepts;
 
-// SAFETY: A `MethodStatic` or an `AttributeStatic` is declared by `#[starlark_module]`, which
-// registers it next to its declaration.
-unsafe impl StaticValueRegistered for NativeMethod {}
-// SAFETY: As above.
-unsafe impl StaticValueRegistered for NativeAttribute {}
-
-/// The function behind a `#[starlark(attribute)]`. The first argument is always `None`.
+/// The function behind a `#[starlark(attribute)]`: the attribute of its argument.
 #[doc(hidden)]
-pub type NativeAttributeFn =
-    for<'v> fn(Option<Value<'v>>, Value<'v>, Heap<'v>) -> crate::Result<Value<'v>>;
+pub type NativeAttributeFn = for<'v> fn(Value<'v>, Heap<'v>) -> crate::Result<Value<'v>>;
 
-/// A native method as a `static`. `#[starlark_module]` declares one for each method.
+/// A native method of a type, before it is bound to a value. `#[starlark_methods]` declares
+/// one for each method.
+///
+/// It is not a Starlark value: what a program holds is the method bound to a value, a
+/// [`BoundMethod`]. It holds nothing that needs a heap or is built eagerly: the function, the
+/// name, and a function that says what its parameters and result are, from which its type and
+/// its documentation are computed when the typechecker or the docs ask.
 #[doc(hidden)]
-pub struct MethodStatic(AllocStaticSimple<NativeMethod>);
+#[derive(Derivative)]
+#[derivative(Debug)]
+pub struct NativeMethod {
+    #[derivative(Debug = "ignore")]
+    pub(crate) function: NativeMethFn,
+    pub(crate) name: &'static str,
+    /// Safe to evaluate speculatively.
+    pub(crate) speculative_exec_safe: bool,
+    #[derivative(Debug = "ignore")]
+    components: fn() -> NativeCallableComponents,
+    #[derivative(Debug = "ignore")]
+    ty: OnceLock<Ty>,
+}
 
-impl MethodStatic {
-    /// `components` says what the method's parameters and result are; its type and its
-    /// documentation are computed from it when they are asked for.
+impl NativeMethod {
     pub const fn new(
         name: &'static str,
         speculative_exec_safe: bool,
         components: fn() -> NativeCallableComponents,
         function: NativeMethFn,
-    ) -> MethodStatic {
-        MethodStatic(AllocStaticSimple::alloc(NativeMethod::new(
+    ) -> NativeMethod {
+        NativeMethod {
+            function,
             name,
             speculative_exec_safe,
             components,
-            function,
-        )))
+            ty: OnceLock::new(),
+        }
     }
 
-    /// The method as a value, for the registry of static values.
-    pub fn value(&'static self) -> Value<'static> {
-        self.0.unpack().to_value()
+    /// The type of the method as a callable.
+    fn ty(&self) -> &Ty {
+        self.ty.get_or_init(|| (self.components)().make_type(None))
     }
 
-    /// The method as a value at the brand of the heap in use.
-    #[inline(always)]
-    fn at<'v>(&'static self) -> Value<'v> {
-        HeapEdge::immortal().rebrand(self.value())
+    pub(crate) fn documentation(&self) -> DocMember {
+        DocMember::Function((self.components)().into_function_docs())
     }
 }
 
-/// A native attribute as a `static`. `#[starlark_module]` declares one for each attribute.
+/// A native attribute of a type. `#[starlark_methods]` declares one for each attribute.
+///
+/// It is not a Starlark value: no program holds an attribute before it is read.
 #[doc(hidden)]
-pub struct AttributeStatic(AllocStaticSimple<NativeAttribute>);
+pub struct NativeAttribute {
+    docstring: Option<&'static str>,
+    /// The type the attribute evaluates to.
+    typ: fn() -> Ty,
+    get: NativeAttributeFn,
+}
 
-impl AttributeStatic {
+impl NativeAttribute {
     pub const fn new(
-        speculative_exec_safe: bool,
         docstring: Option<&'static str>,
         typ: fn() -> Ty,
         get: NativeAttributeFn,
-    ) -> AttributeStatic {
-        AttributeStatic(AllocStaticSimple::alloc(NativeAttribute::new(
-            speculative_exec_safe,
+    ) -> NativeAttribute {
+        NativeAttribute {
             docstring,
             typ,
-            None,
             get,
-        )))
+        }
     }
 
-    /// The attribute as a value, for the registry of static values.
-    pub fn value(&'static self) -> Value<'static> {
-        self.0.unpack().to_value()
+    fn documentation(&self) -> DocMember {
+        DocMember::Property(DocProperty {
+            docs: self
+                .docstring
+                .and_then(|ds| DocString::from_docstring(DocStringKind::Rust, ds)),
+            typ: (self.typ)(),
+        })
     }
 }
 
@@ -118,13 +138,11 @@ enum MemberKind {
     /// A slot of a table that holds no member.
     Empty,
     Method {
-        value: &'static MethodStatic,
-        /// The function is here as well as in the value: a call does not read the value.
+        method: &'static NativeMethod,
+        /// The function is here as well as in the method: a call does not read the method.
         function: NativeMethFn,
     },
-    Attribute {
-        value: &'static AttributeStatic,
-    },
+    Attribute(&'static NativeAttribute),
 }
 
 /// A method or an attribute of a type: one slot of a [`MemberTable`].
@@ -164,17 +182,17 @@ impl Member {
         }
     }
 
-    /// A method. `function` is the function `value` was declared with.
+    /// A method. `name` and `function` are the ones `method` was declared with.
     #[doc(hidden)]
     pub const fn method(
         name: &'static str,
-        value: &'static MethodStatic,
+        method: &'static NativeMethod,
         function: NativeMethFn,
     ) -> Member {
         Member {
             name,
             head: name_head(name),
-            kind: MemberKind::Method { value, function },
+            kind: MemberKind::Method { method, function },
             index: 0,
             short_len: Self::short_len(name),
         }
@@ -182,11 +200,11 @@ impl Member {
 
     /// An attribute.
     #[doc(hidden)]
-    pub const fn attribute(name: &'static str, value: &'static AttributeStatic) -> Member {
+    pub const fn attribute(name: &'static str, attribute: &'static NativeAttribute) -> Member {
         Member {
             name,
             head: name_head(name),
-            kind: MemberKind::Attribute { value },
+            kind: MemberKind::Attribute(attribute),
             index: 0,
             short_len: Self::short_len(name),
         }
@@ -199,11 +217,9 @@ impl Member {
 
     /// The method, for a member that is one.
     #[inline(always)]
-    pub(crate) fn as_method<'v>(&'static self) -> Option<FrozenValueTyped<'v, NativeMethod>> {
+    pub(crate) fn as_method(&'static self) -> Option<&'static NativeMethod> {
         match self.kind {
-            MemberKind::Method { value, .. } => {
-                Some(FrozenValueTyped::new(value.at()).expect("a static method"))
-            }
+            MemberKind::Method { method, .. } => Some(method),
             _ => None,
         }
     }
@@ -218,11 +234,13 @@ impl Member {
         eval: &mut Evaluator<'v, '_, '_>,
     ) -> crate::Result<Value<'v>> {
         match self.kind {
-            MemberKind::Method { value, function } => {
-                eval.with_call_stack(value.at(), Some(span), |eval| function(eval, this, args))
+            MemberKind::Method { method, function } => {
+                eval.with_call_stack(FrameFunction::Method(method), Some(span), |eval| {
+                    function(eval, this, args)
+                })
             }
-            MemberKind::Attribute { value } => {
-                let value = value.0.as_payload().invoke(this, eval.heap())?;
+            MemberKind::Attribute(attribute) => {
+                let value = (attribute.get)(this, eval.heap())?;
                 value.invoke_with_loc(Some(span), args, eval)
             }
             MemberKind::Empty => unreachable!("an empty slot is not handed out"),
@@ -237,20 +255,19 @@ impl Member {
         heap: Heap<'v>,
     ) -> crate::Result<Value<'v>> {
         match self.kind {
-            MemberKind::Method { value, .. } => {
-                let method = FrozenValueTyped::new(value.at()).expect("a static method");
+            MemberKind::Method { method, .. } => {
                 Ok(heap.alloc_complex(BoundMethod::new(this, method)))
             }
-            MemberKind::Attribute { value } => value.0.as_payload().invoke(this, heap),
+            MemberKind::Attribute(attribute) => (attribute.get)(this, heap),
             MemberKind::Empty => unreachable!("an empty slot is not handed out"),
         }
     }
 
-    /// The method before it is bound, or the attribute before it is read.
-    pub(crate) fn value<'v>(&'static self) -> Value<'v> {
+    /// The documentation of the member: a method as a function, an attribute as a property.
+    fn documentation(&self) -> DocMember {
         match self.kind {
-            MemberKind::Method { value, .. } => value.at(),
-            MemberKind::Attribute { value } => HeapEdge::immortal().rebrand(value.value()),
+            MemberKind::Method { method, .. } => method.documentation(),
+            MemberKind::Attribute(attribute) => attribute.documentation(),
             MemberKind::Empty => unreachable!("an empty slot is not handed out"),
         }
     }
@@ -258,21 +275,22 @@ impl Member {
     /// The type of `this.name`: what an attribute evaluates to, or a method as a callable.
     pub(crate) fn ty(&self) -> Ty {
         match self.kind {
-            MemberKind::Method { value, .. } => value.0.as_payload().ty().dupe(),
-            MemberKind::Attribute { value } => value.0.as_payload().ty(),
+            MemberKind::Method { method, .. } => method.ty().dupe(),
+            MemberKind::Attribute(attribute) => (attribute.typ)(),
             MemberKind::Empty => unreachable!("an empty slot is not handed out"),
         }
     }
 }
 
-/// A number of slots that is enough for [`MemberTable::concat`] of two tables with `first` and
-/// `second` slots.
+/// A number of slots that is enough for [`MemberTable::concat`] of two tables with `first`
+/// and `second` slots.
 #[doc(hidden)]
 pub const fn concat_slots(first: usize, second: usize) -> usize {
     (first + second).next_power_of_two()
 }
 
-/// The methods and attributes of a type, as a `static`.
+/// The methods and attributes of a type, without the type: what a [`MemberTable`] holds and a
+/// vtable points at.
 ///
 /// It is a perfect hash table: the multiplier is chosen, when the table is built at compile
 /// time, so that no two of its names share a slot. A lookup therefore reads one slot. A hit
@@ -280,25 +298,20 @@ pub const fn concat_slots(first: usize, second: usize) -> usize {
 /// of one that is; a name of up to sixteen bytes is compared as its length and two words,
 /// which the slot and the [`Symbol`] both hold in place, with no pointer followed.
 #[repr(C)]
-pub struct MemberTable<S: ?Sized = [Member]> {
+pub(crate) struct Members<S: ?Sized = [Member]> {
     multiplier: u32,
     /// `32 - log2(number of slots)`.
     shift: u32,
-    docstring: Option<&'static str>,
     slots: S,
 }
 
-impl<const S: usize> MemberTable<[Member; S]> {
+impl<const S: usize> Members<[Member; S]> {
     /// The table of `members`, in `S` slots.
     ///
-    /// `S` is a power of two that leaves the table at most half full; `#[starlark_module]`
+    /// `S` is a power of two that leaves the table at most half full; `#[starlark_methods]`
     /// works it out. More slots make the search for a multiplier shorter, which matters for
     /// a table of dozens of members, since the search runs in the compiler.
-    #[doc(hidden)]
-    pub const fn new<const N: usize>(
-        docstring: Option<&'static str>,
-        members: [Member; N],
-    ) -> MemberTable<[Member; S]> {
+    const fn new<const N: usize>(members: [Member; N]) -> Members<[Member; S]> {
         assert!(S >= N);
         let mut all = [Member::EMPTY; S];
         let mut i = 0;
@@ -306,21 +319,15 @@ impl<const S: usize> MemberTable<[Member; S]> {
             all[i] = members[i];
             i += 1;
         }
-        Self::of(docstring, all, N)
+        Self::of(all, N)
     }
 
-    /// The table of the members of two tables, the first's before the second's: for a type
-    /// whose methods are declared by two modules. As for [`new`](Self::new), `S` is a power of
-    /// two that leaves the table at most half full.
-    pub const fn concat<const A: usize, const B: usize>(
-        first: &MemberTable<[Member; A]>,
-        second: &MemberTable<[Member; B]>,
-    ) -> MemberTable<[Member; S]> {
-        // The documentation is the second module's, or else the first's.
-        let docstring = match second.docstring {
-            Some(docstring) => Some(docstring),
-            None => first.docstring,
-        };
+    /// The table of the members of two tables, the first's before the second's. As for
+    /// [`new`](Self::new), `S` is a power of two that leaves the table at most half full.
+    const fn concat<const A: usize, const B: usize>(
+        first: &Members<[Member; A]>,
+        second: &Members<[Member; B]>,
+    ) -> Members<[Member; S]> {
         let mut all = [Member::EMPTY; S];
         let mut len = 0;
         // Each table's members in the order they were declared: a slot's `index` says where.
@@ -352,15 +359,11 @@ impl<const S: usize> MemberTable<[Member; S]> {
             }
             index += 1;
         }
-        Self::of(docstring, all, len)
+        Self::of(all, len)
     }
 
     /// The table of the first `len` of `members`.
-    const fn of(
-        docstring: Option<&'static str>,
-        members: [Member; S],
-        len: usize,
-    ) -> MemberTable<[Member; S]> {
+    const fn of(members: [Member; S], len: usize) -> Members<[Member; S]> {
         assert!(S.is_power_of_two() && S >= 2 && S >= 2 * len);
         let shift = 32 - S.trailing_zeros();
 
@@ -409,113 +412,294 @@ impl<const S: usize> MemberTable<[Member; S]> {
             i += 1;
         }
 
-        MemberTable {
+        Members {
             multiplier,
             shift,
-            docstring,
             slots,
         }
     }
 }
 
-/// A type's table of members, as [`StarlarkType::MEMBERS`](crate::values::StarlarkType::MEMBERS)
-/// holds it.
+/// The methods and attributes that are declared for the type `T`, as a `static`.
 ///
-/// It is a pointer and not a `&'static MemberTable` because of [`LateMemberTable`]: a reference
+/// ```ignore
+/// #[starlark_methods]
+/// static FOO_METHODS: MemberTable<Foo> = {
+///     /// The name.
+///     #[starlark(attribute)]
+///     fn name<'v>(this: &'v Foo) -> starlark::Result<&'v str> {
+///         Ok(this.name.as_str())
+///     }
+///
+///     /// The name, `n` times.
+///     #[starlark(method)]
+///     fn repeat(this: &Foo, n: u32) -> starlark::Result<String> {
+///         Ok(this.name.repeat(n as usize))
+///     }
+/// };
+///
+/// #[starlark_value(type = "foo", methods = FOO_METHODS)]
+/// impl<'v> StarlarkValue<'v> for Foo {}
+/// ```
+///
+/// [`#[starlark_methods]`](macro@crate::starlark_methods) says how a member is written.
+///
+/// # The type of the table
+///
+/// `T` is the type of every member's receiver: `this` is declared with a conversion from `T`.
+///
+/// A table only becomes the table of a type that `T`
+/// [takes](crate::values::type_expr::Accepts): `T` itself, or an alternative of `T` if it is a
+/// union. So a member is not reached through a value that its receiver cannot be, and a
+/// block that names a table declared for another type does not compile:
+///
+/// ```compile_fail
+/// # use allocative::Allocative;
+/// # use derive_more::Display;
+/// # use starlark::environment::MemberTable;
+/// # use starlark::starlark_methods;
+/// # use starlark::values::NoSerialize;
+/// # use starlark::values::ProvidesStaticType;
+/// # use starlark::values::StarlarkPagable;
+/// # use starlark::values::StarlarkValue;
+/// # use starlark::values::string::StarlarkStr;
+/// # use starlark_derive::starlark_value;
+/// #[starlark_methods]
+/// static STR_METHODS: MemberTable<StarlarkStr> = {
+///     #[starlark(method)]
+///     fn twice(this: &str) -> starlark::Result<String> {
+///         Ok(this.repeat(2))
+///     }
+/// };
+///
+/// # #[derive(Debug, Display, ProvidesStaticType, NoSerialize, StarlarkPagable, Allocative)]
+/// # #[display("Foo")]
+/// # struct Foo;
+/// #[starlark_value(type = "foo", methods = STR_METHODS)]
+/// impl<'v> StarlarkValue<'v> for Foo {}
+/// ```
+///
+/// Nor does a member whose receiver is not a conversion from `T`, a plain `Value` included:
+///
+/// ```compile_fail
+/// # use starlark::environment::MemberTable;
+/// # use starlark::starlark_methods;
+/// # use starlark::values::Value;
+/// # use starlark::values::string::StarlarkStr;
+/// #[starlark_methods]
+/// static STR_METHODS: MemberTable<StarlarkStr> = {
+///     #[starlark(method)]
+///     fn twice<'v>(this: Value<'v>) -> starlark::Result<String> {
+///         Ok(this.to_str().repeat(2))
+///     }
+/// };
+/// ```
+///
+/// A type with a lifetime parameter is named without it, or at `'static`:
+/// `MemberTable<Foo>` for a `Foo<'v>`.
+pub struct MemberTable<T, S: ?Sized = [Member]> {
+    receiver: PhantomData<fn(&T)>,
+    members: Members<S>,
+}
+
+impl<T, const S: usize> MemberTable<T, [Member; S]> {
+    /// `#[starlark_methods]` writes this. `S` is a power of two that leaves the table at most
+    /// half full.
+    #[doc(hidden)]
+    pub const fn new<const N: usize>(members: [Member; N]) -> MemberTable<T, [Member; S]> {
+        MemberTable {
+            receiver: PhantomData,
+            members: Members::new(members),
+        }
+    }
+
+    /// The table of the members of two tables, the first's before the second's, for a type
+    /// that both take: a type that names a table and has members written in its block.
+    /// `#[starlark_value]` writes this. As for [`new`](Self::new), `S` is a power of two that
+    /// leaves the table at most half full.
+    #[doc(hidden)]
+    pub const fn concat<T1, Path1, const A: usize, T2, Path2, const B: usize>(
+        first: &MemberTable<T1, [Member; A]>,
+        second: &MemberTable<T2, [Member; B]>,
+    ) -> MemberTable<T, [Member; S]>
+    where
+        T1: Accepts<'static, T, Path1>,
+        T2: Accepts<'static, T, Path2>,
+    {
+        MemberTable {
+            receiver: PhantomData,
+            members: Members::concat(&first.members, &second.members),
+        }
+    }
+
+    /// The table as the table of the type `X`, which `T` has to take.
+    ///
+    /// `#[starlark_value(methods = ..)]` writes this. The types are compared without their
+    /// lifetimes, which a `static` cannot name.
+    #[doc(hidden)]
+    pub const fn for_type<'v, X, Path>(&'static self) -> MemberTableRef<X>
+    where
+        X: ProvidesStaticType<'v>,
+        X::StaticType: Sized,
+        T: Accepts<'static, X::StaticType, Path>,
+    {
+        let members: &'static Members = &self.members;
+        MemberTableRef(NonNull::from_ref(members), PhantomData)
+    }
+}
+
+/// The number of slots of `table`, for the type of a table that is put together from two.
+#[doc(hidden)]
+pub const fn slots<T, const S: usize>(table: &MemberTable<T, [Member; S]>) -> usize {
+    let _ = table;
+    S
+}
+
+/// The table of members of the type `X`, as
+/// [`StarlarkType::MEMBERS`](crate::values::StarlarkType::MEMBERS) holds it: one that was
+/// found to be for `X` where it was named.
+///
+/// It is a pointer and not a `&'static Members` because of [`LateMemberTable`]: a reference
 /// in a constant would say that the table is never written.
-#[derive(Clone, Copy)]
-pub struct MemberTableRef(NonNull<MemberTable>);
+pub struct MemberTableRef<X: ?Sized>(NonNull<Members>, PhantomData<fn(&X)>);
+
+impl<X: ?Sized> Clone for MemberTableRef<X> {
+    fn clone(&self) -> Self {
+        *self
+    }
+}
+
+impl<X: ?Sized> Copy for MemberTableRef<X> {}
 
 // SAFETY: It points to a `static`, which is only written as `LateMemberTable::extend` allows.
-unsafe impl Send for MemberTableRef {}
+unsafe impl<X: ?Sized> Send for MemberTableRef<X> {}
 // SAFETY: As above.
-unsafe impl Sync for MemberTableRef {}
+unsafe impl<X: ?Sized> Sync for MemberTableRef<X> {}
 
-impl MemberTableRef {
-    /// `#[starlark_value(methods = ..)]` writes this.
-    #[doc(hidden)]
-    pub const fn new(table: &'static MemberTable) -> MemberTableRef {
-        MemberTableRef(NonNull::from_ref(table))
+impl<X: ?Sized> MemberTableRef<X> {
+    /// The table without the type it is for, as a vtable holds it.
+    pub(crate) const fn erased(self) -> ErasedMemberTableRef {
+        ErasedMemberTableRef(self.0)
     }
 
     #[inline(always)]
-    pub(crate) fn table(self) -> &'static MemberTable {
+    pub(crate) fn table(self) -> &'static Members {
+        self.erased().table()
+    }
+}
+
+/// A table of members without the type it is for: what a vtable holds, where the type is the
+/// vtable's.
+///
+/// It is a type of its own and not a [`MemberTableRef`] of a type that stands for "any type":
+/// whatever stood in could one day be a type, and its table would then pass for an erased one.
+#[derive(Clone, Copy)]
+pub(crate) struct ErasedMemberTableRef(NonNull<Members>);
+
+// SAFETY: It points to a `static`, which is only written as `LateMemberTable::extend` allows.
+unsafe impl Send for ErasedMemberTableRef {}
+// SAFETY: As above.
+unsafe impl Sync for ErasedMemberTableRef {}
+
+impl ErasedMemberTableRef {
+    #[inline(always)]
+    pub(crate) fn table(self) -> &'static Members {
         // SAFETY: It points to a `static`, and a `LateMemberTable` is not written while it is
         // read.
         unsafe { self.0.as_ref() }
     }
 }
 
-/// The table of members of a type whose modules of methods are declared in crates that depend
-/// on the crate of the type, so that it cannot be a constant where the type is defined.
+/// The table of members of a type whose members are declared in crates that depend on the
+/// crate of the type, so that it cannot be a constant where the type is defined.
 ///
-/// The table is a `static` with room for `S` members' slots, empty until the modules are added
+/// The table is a `static` with room for `S` members' slots, empty until the tables are added
 /// when the program starts. It is read like any other table, with no test for whether it has
 /// been filled: before it is, the type has no methods.
 ///
 /// ```ignore
-/// pub static FOO_MEMBERS: LateMemberTable<64> = LateMemberTable::new();
+/// pub static FOO_MEMBERS: LateMemberTable<Foo, 64> = LateMemberTable::new();
 ///
-/// #[starlark_value(type = "foo")]
-/// impl<'v> StarlarkValue<'v> for Foo {
-///     const MEMBERS: Option<MemberTableRef> = Some(FOO_MEMBERS.table());
-/// }
+/// #[starlark_value(type = "foo", methods = FOO_MEMBERS)]
+/// impl<'v> StarlarkValue<'v> for Foo {}
 ///
-/// // In a crate that depends on the one above, as the program starts:
-/// unsafe { FOO_MEMBERS.extend(&FOO_METHODS_MEMBERS) };
+/// // In a crate that depends on the one above:
+/// #[starlark_methods]
+/// static FOO_METHODS: MemberTable<Foo> = { .. };
+///
+/// // and as the program starts:
+/// unsafe { FOO_MEMBERS.extend(&FOO_METHODS) };
 /// ```
 ///
-/// where `FOO_METHODS_MEMBERS` is the static that `#[starlark_module]` declares next to a
-/// module `foo_methods`.
-pub struct LateMemberTable<const S: usize>(UnsafeCell<MemberTable<[Member; S]>>);
+/// `T` is the type of every member's receiver, as for a [`MemberTable`]: the table becomes the
+/// table of a type that `T` takes, and it takes the members of a table whose type takes `T`.
+pub struct LateMemberTable<T, const S: usize> {
+    receiver: PhantomData<fn(&T)>,
+    members: UnsafeCell<Members<[Member; S]>>,
+}
 
 // SAFETY: The table is written only by `extend`, whose caller answers for nothing else reading
 // or writing it then.
-unsafe impl<const S: usize> Sync for LateMemberTable<S> {}
+unsafe impl<T, const S: usize> Sync for LateMemberTable<T, S> {}
 
-impl<const S: usize> LateMemberTable<S> {
+impl<T, const S: usize> LateMemberTable<T, S> {
     /// An empty table. `S` is a power of two and at least twice the number of members the
     /// table is going to have.
-    pub const fn new() -> LateMemberTable<S> {
-        LateMemberTable(UnsafeCell::new(MemberTable::of(
-            None,
-            [Member::EMPTY; S],
-            0,
-        )))
+    pub const fn new() -> LateMemberTable<T, S> {
+        LateMemberTable {
+            receiver: PhantomData,
+            members: UnsafeCell::new(Members::of([Member::EMPTY; S], 0)),
+        }
     }
 
-    /// The table, for the type's `MEMBERS`.
-    pub const fn table(&'static self) -> MemberTableRef {
-        let table: *mut MemberTable = self.0.get();
+    /// The table as the table of the type `X`, which `T` has to take.
+    /// `#[starlark_value(methods = ..)]` writes this, as it does for a [`MemberTable`].
+    #[doc(hidden)]
+    pub const fn for_type<'v, X, Path>(&'static self) -> MemberTableRef<X>
+    where
+        X: ProvidesStaticType<'v>,
+        X::StaticType: Sized,
+        T: Accepts<'static, X::StaticType, Path>,
+    {
+        let table: *mut Members = self.members.get();
         // SAFETY: A pointer to a `static` is not null.
-        MemberTableRef(unsafe { NonNull::new_unchecked(table) })
+        MemberTableRef(unsafe { NonNull::new_unchecked(table) }, PhantomData)
     }
 
-    /// Adds the members of `module` after the ones the table has.
+    /// Adds the members of `members` after the ones the table has. Their receivers are of
+    /// this table's type, so the type they are declared for has to take it.
     ///
     /// # Safety
     ///
     /// Nothing reads the table during the call, and no member that was found in it before the
     /// call is used after. Both hold where the program starts, before any Starlark is
     /// evaluated.
-    pub unsafe fn extend(&'static self, module: &'static MemberTable) {
+    pub unsafe fn extend<T2, Path, const N: usize>(
+        &'static self,
+        members: &'static MemberTable<T2, [Member; N]>,
+    ) where
+        T2: Accepts<'static, T, Path>,
+    {
         // SAFETY: The caller says that nothing else has access to the table now.
-        let table = unsafe { &mut *self.0.get() };
-        let mut members = [Member::EMPTY; S];
+        let table = unsafe { &mut *self.members.get() };
+        let mut all = [Member::EMPTY; S];
         let mut len = 0;
-        for member in table.declared().into_iter().chain(module.declared()) {
+        for member in table
+            .declared()
+            .into_iter()
+            .chain(members.members.declared())
+        {
             assert!(len < S, "a `LateMemberTable` with too few slots");
-            members[len] = *member;
+            all[len] = *member;
             len += 1;
         }
-        let docstring = module.docstring.or(table.docstring);
-        *table = MemberTable::of(docstring, members, len);
+        *table = Members::of(all, len);
     }
 }
 
-impl<S: ?Sized + AsRef<[Member]>> MemberTable<S> {
+impl<S: ?Sized + AsRef<[Member]>> Members<S> {
     /// The members, in the order they were declared.
-    pub fn members(&'static self) -> Vec<&'static Member> {
+    pub(crate) fn members(&'static self) -> Vec<&'static Member> {
         self.declared()
     }
 
@@ -532,7 +716,7 @@ impl<S: ?Sized + AsRef<[Member]>> MemberTable<S> {
     }
 }
 
-impl MemberTable {
+impl Members {
     #[inline(always)]
     fn slot(&'static self, hash: StarlarkHashValue) -> &'static Member {
         let slot = (hash.get().wrapping_mul(self.multiplier) >> self.shift) as usize;
@@ -566,13 +750,13 @@ impl MemberTable {
         }
     }
 
-    /// The documentation of a type `ty` that has these members.
-    pub fn documentation(&'static self, ty: Ty) -> DocType {
+    /// The documentation of a type `ty` that has these members and is documented by `docs`.
+    pub(crate) fn documentation(&'static self, docs: Option<&'static str>, ty: Ty) -> DocType {
         DocType::of_members(
-            self.docstring,
+            docs,
             self.members()
                 .into_iter()
-                .map(|member| (member.name(), member.value())),
+                .map(|member| (member.name(), member.documentation())),
             ty,
         )
     }

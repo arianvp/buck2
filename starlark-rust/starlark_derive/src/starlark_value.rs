@@ -19,10 +19,14 @@ use std::collections::HashMap;
 
 use quote::ToTokens;
 use quote::quote;
+use quote::quote_spanned;
 use syn::spanned::Spanned;
 
-use crate::constructor::constructor_module;
+use crate::constructor::constructor_function;
 use crate::constructor::take_constructor;
+use crate::members::is_declared_in_block;
+use crate::members::members_table;
+use crate::members::take_members;
 use crate::membership::memberships_impl;
 use crate::membership::take_memberships;
 use crate::typed_behaviour::Typing;
@@ -48,16 +52,14 @@ struct StarlarkValueAttrs {
     /// The `type()` string. Required unless the impl is a representation that names its
     /// `Type`, whose string it is then.
     typ: Option<syn::Expr>,
-    vtable: VtableMode,
     alloc: AllocMode,
-    /// `type_expr = by_hand`: the type writes its own `StarlarkTypeExpr`,
-    /// `StarlarkTypeExprStable` and `UnionPayload` impls. A container does: its Rust type is
+    /// `type_expr = by_hand`: the type writes its own `StarlarkTypeExpr` and
+    /// `StarlarkTypeExprStable` impls. A container does: its Rust type is
     /// generic over the item type and is the `StarlarkType` at one instantiation only.
     type_expr_by_hand: bool,
-    /// `methods = path`: the `#[starlark_module]` function whose members are the type's
-    /// methods and attributes. `methods = [path, path]` for a type that has the members of two
-    /// modules.
-    methods: Vec<syn::Path>,
+    /// `methods = TABLE`: a table of members that the type has besides the ones written in
+    /// its block.
+    methods: Option<syn::Path>,
 }
 
 /// How the representation is allocated, which decides the `AllocRepresentation` and
@@ -65,38 +67,23 @@ struct StarlarkValueAttrs {
 /// `ImplStarlarkValue::alloc_impls`.
 #[derive(Copy, Clone, PartialEq, Eq)]
 enum AllocMode {
-    /// Decided by the shape of `Self`'s generics and the vtable flags.
+    /// Decided by the shape of `Self`'s generics.
     Default,
     /// `alloc = simple`: a `'static` representation, on either heap.
     Simple,
-    /// `alloc = complex`: traced and frozen by its `Freeze` impl; also on the frozen heap when
-    /// `frozen_vtable` says the type is its own frozen form.
+    /// `alloc = complex`: an unfrozen type whose frozen form is another type. Traced, frozen
+    /// by its `Freeze` impl, and only on the unfrozen heap.
     Complex,
-    /// `no_freeze`: traced, never frozen, and only on the unfrozen heap.
+    /// `alloc = complex_and_frozen`: a `T<'v>` that is its own frozen form, as `complex` on
+    /// the unfrozen heap and as `frozen` on the frozen heap.
+    ComplexAndFrozen,
+    /// `no_freeze`: traced, never frozen, and only on the unfrozen heap. It need not be
+    /// `StarlarkPagable + Sync`.
     ComplexNoFreeze,
     /// `alloc = frozen`: a frozen form, only on the frozen heap.
     Frozen,
     /// `alloc = by_hand`: the representation writes its own impls, as an inline one must.
     ByHand,
-}
-
-/// Which vtable registrations are emitted next to the impl; see
-/// `ImplStarlarkValue::vtable_registration`. At most one of the flags may be given.
-#[derive(Copy, Clone, PartialEq, Eq)]
-enum VtableMode {
-    /// Decided by the shape of `Self`'s generics.
-    Default,
-    /// `skip_vtable`: register nothing. For types whose frozen representation handles
-    /// serialization.
-    Skip,
-    /// `no_freeze`: register only the typing-side vtable (`TyStarlarkValueVTable`); skip the
-    /// pagable `AValue` vtable that would require `T: StarlarkPagable + Sync`. The type is
-    /// never frozen, and is allocated so.
-    TyOnly,
-    /// `frozen_vtable`: a lifetime-parameterized `T<'v>` is its own frozen form, so besides the
-    /// typing-side vtable register the pagable `AValue` vtable for `T<'static>`, which is what
-    /// makes every `T<'v>` `VtableRegistered`. Requires `T<'static>: StarlarkPagable + Sync`.
-    Frozen,
 }
 
 impl StarlarkValueAttrs {
@@ -108,17 +95,6 @@ impl StarlarkValueAttrs {
             ));
         }
         self.alloc = mode;
-        Ok(())
-    }
-
-    fn set_vtable_mode(&mut self, name: &syn::Ident, mode: VtableMode) -> syn::Result<()> {
-        if self.vtable != VtableMode::Default {
-            return Err(syn::Error::new_spanned(
-                name,
-                "at most one of `skip_vtable`, `no_freeze`, `frozen_vtable` may be given",
-            ));
-        }
-        self.vtable = mode;
         Ok(())
     }
 }
@@ -134,10 +110,9 @@ impl syn::parse::Parse for StarlarkValueAttrs {
         };
         let mut attrs = StarlarkValueAttrs {
             typ,
-            vtable: VtableMode::Default,
             alloc: AllocMode::Default,
             type_expr_by_hand: false,
-            methods: Vec::new(),
+            methods: None,
         };
 
         loop {
@@ -152,32 +127,14 @@ impl syn::parse::Parse for StarlarkValueAttrs {
                 }
             }
             let name = input.parse::<syn::Ident>()?;
-            if name == "skip_vtable" {
-                attrs.set_vtable_mode(&name, VtableMode::Skip)?;
-            } else if name == "no_freeze" {
-                attrs.set_vtable_mode(&name, VtableMode::TyOnly)?;
+            if name == "no_freeze" {
                 attrs.set_alloc_mode(&name, AllocMode::ComplexNoFreeze)?;
-            } else if name == "frozen_vtable" {
-                attrs.set_vtable_mode(&name, VtableMode::Frozen)?;
             } else if name == "methods" {
                 input.parse::<syn::Token![=]>()?;
-                if !attrs.methods.is_empty() {
+                if attrs.methods.is_some() {
                     return Err(syn::Error::new_spanned(name, "`methods` is given twice"));
                 }
-                if input.peek(syn::token::Bracket) {
-                    let list;
-                    syn::bracketed!(list in input);
-                    let modules = list.parse_terminated(syn::Path::parse, syn::Token![,])?;
-                    if modules.len() != 2 {
-                        return Err(syn::Error::new_spanned(
-                            name,
-                            "`methods = [..]` names two modules; a single one is named without brackets",
-                        ));
-                    }
-                    attrs.methods = modules.into_iter().collect();
-                } else {
-                    attrs.methods = vec![input.parse::<syn::Path>()?];
-                }
+                attrs.methods = Some(input.parse::<syn::Path>()?);
             } else if name == "alloc" {
                 input.parse::<syn::Token![=]>()?;
                 let kind = input.parse::<syn::Ident>()?;
@@ -185,6 +142,8 @@ impl syn::parse::Parse for StarlarkValueAttrs {
                     AllocMode::Simple
                 } else if kind == "complex" {
                     AllocMode::Complex
+                } else if kind == "complex_and_frozen" {
+                    AllocMode::ComplexAndFrozen
                 } else if kind == "frozen" {
                     AllocMode::Frozen
                 } else if kind == "by_hand" {
@@ -192,7 +151,7 @@ impl syn::parse::Parse for StarlarkValueAttrs {
                 } else {
                     return Err(syn::Error::new_spanned(
                         kind,
-                        "`alloc` is one of `simple`, `complex`, `frozen`, `by_hand`; a representation that cannot be frozen says `no_freeze`",
+                        "`alloc` is one of `simple`, `complex`, `complex_and_frozen`, `frozen`, `by_hand`; a representation that cannot be frozen says `no_freeze`",
                     ));
                 };
                 attrs.set_alloc_mode(&name, mode)?;
@@ -206,7 +165,7 @@ impl syn::parse::Parse for StarlarkValueAttrs {
             } else {
                 return Err(syn::Error::new_spanned(
                     name,
-                    "unknown attribute, allowed attributes are `skip_vtable`, `no_freeze`, `frozen_vtable`, `alloc = ...`, `methods = ...`, `type_expr = by_hand`",
+                    "unknown attribute, allowed attributes are `no_freeze`, `alloc = ...`, `methods = ...`, `type_expr = by_hand`",
                 ));
             }
         }
@@ -236,13 +195,28 @@ struct ImplStarlarkValue {
     attrs: StarlarkValueAttrs,
 }
 
-/// The `type Get` or the `fn get` of a block: the items of the type as a type expression.
+/// The `type Get` or the `fn get` of a block: what a value of the type is read through.
 fn is_get_item(item: &syn::ImplItem) -> bool {
     match item {
         syn::ImplItem::Type(t) => t.ident == "Get",
-        syn::ImplItem::Fn(f) => f.sig.ident == "get",
+        syn::ImplItem::Fn(f) => f.sig.ident == "get" && !is_declared_in_block(f),
         _ => false,
     }
+}
+
+/// The `fn starlark_type_repr` of a block: the type as a `Ty`, where it is not the nominal
+/// type.
+fn is_type_repr_item(item: &syn::ImplItem) -> bool {
+    match item {
+        syn::ImplItem::Fn(f) => f.sig.ident == "starlark_type_repr" && !is_declared_in_block(f),
+        _ => false,
+    }
+}
+
+/// An item of a block that is the type's as a type expression: the block writes it, and it
+/// goes to the `StarlarkTypeExpr` impl.
+fn is_type_expr_item(item: &syn::ImplItem) -> bool {
+    is_get_item(item) || is_type_repr_item(item)
 }
 
 /// An item of an `impl StarlarkValue` block that stays on the representation. Everything else
@@ -250,15 +224,17 @@ fn is_get_item(item: &syn::ImplItem) -> bool {
 fn is_representation_item(item: &syn::ImplItem) -> bool {
     match item {
         syn::ImplItem::Type(t) => t.ident == "Type",
-        syn::ImplItem::Fn(f) => matches!(
-            f.sig.ident.to_string().as_str(),
-            "type_matches_value" | "as_type_compiled_dyn" | "is_special" | "get_typed"
-        ),
+        syn::ImplItem::Fn(f) => {
+            matches!(
+                f.sig.ident.to_string().as_str(),
+                "type_matches_value" | "as_type_compiled_dyn" | "is_special" | "get_typed"
+            ) && !is_declared_in_block(f)
+        }
         _ => false,
     }
 }
 
-/// The shape of the generics on the impl's `Self`; see `ImplStarlarkValue::vtable_registration`.
+/// The shape of the generics on the impl's `Self`; see `ImplStarlarkValue::alloc_impls`.
 #[derive(Copy, Clone, PartialEq, Eq)]
 enum GenericsShape {
     /// No generics anywhere, e.g. `Foo`.
@@ -317,26 +293,22 @@ impl ImplStarlarkValue {
         })
     }
 
+    /// `const DOCS`, for a block that has a doc comment: the type's documentation.
+    fn const_docs(&self) -> syn::Result<Option<syn::ImplItem>> {
+        Ok(
+            crate::module::parse::parse_docstring(&self.input.attrs)?.map(|docs| {
+                syn::parse_quote! {
+                    const DOCS: std::option::Option<&'static str> = std::option::Option::Some(#docs);
+                }
+            }),
+        )
+    }
+
     fn const_type(&self) -> syn::Result<syn::ImplItem> {
         let typ = self.typ()?;
         syn::parse2(quote! {
             const TYPE: &'static str = #typ;
         })
-    }
-
-    /// `get_type_starlark_repr` when the block does not override it: the nominal type, named
-    /// through the representation (for a view, through its canonical representation, which
-    /// `#[derive(StarlarkRepresentations)]` picks).
-    fn get_type_starlark_repr(&self) -> syn::Result<Option<syn::ImplItem>> {
-        if self.has_fn("get_type_starlark_repr") {
-            return Ok(None);
-        }
-        let nominal = self.nominal_ty();
-        Ok(Some(syn::parse_quote! {
-            fn get_type_starlark_repr() -> starlark::typing::Ty {
-                #nominal
-            }
-        }))
     }
 
     /// The nominal type as a `Ty`, named through the representation (for a view, through its
@@ -352,26 +324,6 @@ impl ImplStarlarkValue {
                     <Self as starlark::__derive_refs::ViewOfRepresentations<#lt>>::Canonical,
                 >()
             },
-        }
-    }
-
-    /// A view is its own handle, so it is a union payload as itself.
-    fn union_payload_is_self(&self) -> proc_macro2::TokenStream {
-        let lt = &self.lifetime_param;
-        let params = &self.input.generics.params;
-        let where_clause = &self.input.generics.where_clause;
-        let self_ty = &self.input.self_ty;
-        quote! {
-            impl<#params> starlark::values::type_expr::UnionPayload<#lt> for #self_ty
-            #where_clause
-            {
-                type Expr = Self;
-
-                #[inline]
-                fn from_value(value: starlark::values::Value<#lt>) -> Option<Self> {
-                    <Self as starlark::values::StarlarkTypeExpr<#lt>>::get(value)
-                }
-            }
         }
     }
 
@@ -415,29 +367,41 @@ impl ImplStarlarkValue {
     }
 
     /// The type as a type expression: the `StarlarkTypeExpr` and `StarlarkTypeExprStable`
-    /// impls that `StarlarkType` has as its supertraits. `Get` and `get` are `get_items`, the
-    /// block's own or the default; the `Ty` is the type's.
-    fn type_expr_impl(
-        &self,
-        get_items: Vec<syn::ImplItem>,
-    ) -> syn::Result<proc_macro2::TokenStream> {
+    /// impls that `StarlarkType` has as its supertraits. `items` are what the block writes of
+    /// it. What it does not write is the default: the handle of the representation for `Get`
+    /// and `get`, and the nominal type for the `Ty`.
+    fn type_expr_impl(&self, items: Vec<syn::ImplItem>) -> syn::Result<proc_macro2::TokenStream> {
         if self.attrs.type_expr_by_hand {
-            return match get_items.first() {
+            return match items.first() {
                 None => Ok(quote! {}),
                 Some(item) => Err(syn::Error::new_spanned(
                     item,
-                    "with `type_expr = by_hand` the type's `Get` and `get` are in the \
-                     `StarlarkTypeExpr` impl it writes",
+                    "with `type_expr = by_hand` the type's `Get`, `get` and \
+                     `starlark_type_repr` are in the `StarlarkTypeExpr` impl it writes",
                 )),
             };
         }
         let lt = &self.lifetime_param;
         let (impl_generics, _, where_clause) = self.input.generics.split_for_impl();
         let self_ty = &self.input.self_ty;
+        let (type_repr, get_items): (Vec<syn::ImplItem>, Vec<syn::ImplItem>) =
+            items.into_iter().partition(is_type_repr_item);
         let get_items = if get_items.is_empty() {
             self.default_get_items()
         } else {
             get_items
+        };
+        let type_repr = match type_repr.into_iter().next() {
+            Some(type_repr) => type_repr,
+            None => {
+                let nominal = self.nominal_ty();
+                syn::parse_quote! {
+                    #[inline]
+                    fn starlark_type_repr() -> starlark::typing::Ty {
+                        #nominal
+                    }
+                }
+            }
         };
         Ok(quote! {
             impl #impl_generics starlark::values::StarlarkTypeExpr<#lt> for #self_ty
@@ -445,85 +409,90 @@ impl ImplStarlarkValue {
             {
                 #( #get_items )*
 
-                #[inline]
-                fn starlark_type_repr() -> starlark::typing::Ty {
-                    <Self as starlark::values::StarlarkType<#lt>>::get_type_starlark_repr()
-                }
+                #type_repr
             }
 
             impl #impl_generics starlark::values::StarlarkTypeExprStable<#lt> for #self_ty
             #where_clause
             {
             }
+
+            impl #impl_generics starlark::values::type_expr::Keyed<#lt> for #self_ty
+            #where_clause
+            {
+                type Key = Self;
+            }
         })
     }
 
-    /// `module` is a `#[starlark_module]` function; that macro declares, next to it, statics
-    /// named after it. This is the path of one of them.
-    fn module_static(module: &syn::Path, suffix: &str) -> syn::Path {
-        let mut path = module.clone();
-        let last = path.segments.last_mut().expect("a path has a segment");
-        last.ident = quote::format_ident!(
-            "{}_{}",
-            last.ident.to_string().to_uppercase(),
-            suffix,
-            span = last.ident.span()
-        );
-        path
-    }
-
-    /// For `methods = ..`: the table of the type's members as its `MEMBERS`. Also the item that
-    /// goes before the block, which a type with two modules has: the table of both.
-    fn methods(&self) -> (proc_macro2::TokenStream, Vec<syn::ImplItem>) {
-        let (before, members): (proc_macro2::TokenStream, syn::Path) = match self
-            .attrs
-            .methods
-            .as_slice()
-        {
-            [] => return (proc_macro2::TokenStream::new(), Vec::new()),
-            [module] => (
-                proc_macro2::TokenStream::new(),
-                Self::module_static(module, "MEMBERS"),
-            ),
-            modules => {
-                let (first, second) = (&modules[0], &modules[1]);
-                // The static needs a name that no other block of the module has.
-                let mut hasher = std::collections::hash_map::DefaultHasher::new();
-                std::hash::Hash::hash(
-                    &self.input.self_ty.to_token_stream().to_string(),
-                    &mut hasher,
-                );
-                let unique = std::hash::Hasher::finish(&hasher);
-                let members = quote::format_ident!("__STARLARK_MEMBERS_{:016X}", unique);
-                let (first_members, second_members) = (
-                    Self::module_static(first, "MEMBERS"),
-                    Self::module_static(second, "MEMBERS"),
-                );
-                let (first_slots, second_slots) = (
-                    Self::module_static(first, "SLOTS"),
-                    Self::module_static(second, "SLOTS"),
-                );
-                (
-                    quote! {
-                        static #members: starlark::environment::MemberTable<
-                            [starlark::environment::Member;
-                                starlark::environment::concat_slots(#first_slots, #second_slots)],
-                        > = starlark::environment::MemberTable::concat(
-                            &#first_members,
-                            &#second_members,
-                        );
-                    },
-                    syn::parse_quote! { #members },
-                )
-            }
-        };
-        (
-            before,
+    /// The table of the type's members as its `MEMBERS`: the table that `methods = ..` names,
+    /// and `own`, the table of the members written in the block. Also the items that go
+    /// before the block: the function that says a table is this type's, and for a type whose
+    /// members come from two places the table of both.
+    fn methods(
+        &self,
+        own: Option<&syn::Ident>,
+    ) -> syn::Result<(proc_macro2::TokenStream, Vec<syn::ImplItem>)> {
+        let members_const = |members: syn::Expr| -> Vec<syn::ImplItem> {
             vec![syn::parse_quote! {
-                const MEMBERS: std::option::Option<starlark::environment::MemberTableRef> =
-                    std::option::Option::Some(starlark::environment::MemberTableRef::new(&#members));
-            }],
-        )
+                const MEMBERS: std::option::Option<starlark::environment::MemberTableRef<Self>> =
+                    std::option::Option::Some(#members);
+            }]
+        };
+        // What the block generates outside of it needs a name that no other block of the module
+        // has.
+        let hash = {
+            let mut hasher = std::collections::hash_map::DefaultHasher::new();
+            std::hash::Hash::hash(
+                &self.input.self_ty.to_token_stream().to_string(),
+                &mut hasher,
+            );
+            std::hash::Hasher::finish(&hasher)
+        };
+        // A table of members as the table of this type, which it is only if the type the table
+        // is declared for takes this one. That is asked in a function outside of the block: a
+        // `where Self: ProvidesStaticType<'v>` on the block would make the static type opaque
+        // inside of it.
+        let for_this_type = |table: &dyn ToTokens, span: proc_macro2::Span| {
+            let for_type = quote::format_ident!("__starlark_members_{:016x}", hash);
+            let params = &self.input.generics.params;
+            let self_ty = &self.input.self_ty;
+            let function = quote_spanned! { span =>
+                #[allow(unused_lifetimes)]
+                const fn #for_type<#params>() -> starlark::environment::MemberTableRef<#self_ty> {
+                    #table.for_type::<#self_ty, _>()
+                }
+            };
+            (function, members_const(syn::parse_quote! { #for_type() }))
+        };
+        match (&self.attrs.methods, own) {
+            (None, None) => Ok((proc_macro2::TokenStream::new(), Vec::new())),
+            (None, Some(own)) => Ok(for_this_type(own, own.span())),
+            (Some(table), None) => Ok(for_this_type(table, table.span())),
+            (Some(table), Some(own)) => {
+                let both = quote::format_ident!("__STARLARK_MEMBERS_{:016X}", hash);
+                let static_ty = self.self_ty_with_lifetime(syn::parse_quote! { 'static });
+                let concat: syn::Expr = syn::parse_quote_spanned! { table.span() =>
+                    starlark::environment::MemberTable::concat(&#table, &#own)
+                };
+                let (function, members) = for_this_type(&both, table.span());
+                Ok((
+                    quote! {
+                        static #both: starlark::environment::MemberTable<
+                            #static_ty,
+                            [starlark::environment::Member;
+                                starlark::environment::concat_slots(
+                                    starlark::environment::slots(&#table),
+                                    starlark::environment::slots(&#own),
+                                )],
+                        > = #concat;
+
+                        #function
+                    },
+                    members,
+                ))
+            }
+        }
     }
 
     /// What goes before the block to declare the type's symbol. With a `constructor` that is
@@ -533,7 +502,7 @@ impl ImplStarlarkValue {
     fn type_symbol(
         &self,
         constructor: Option<&syn::ImplItemFn>,
-    ) -> syn::Result<proc_macro2::TokenStream> {
+    ) -> syn::Result<(proc_macro2::TokenStream, Option<syn::ImplItem>)> {
         if self.generics_shape() == GenericsShape::Other {
             if let Some(constructor) = constructor {
                 return Err(syn::Error::new_spanned(
@@ -541,7 +510,7 @@ impl ImplStarlarkValue {
                     "a block that is generic over a type cannot have a constructor",
                 ));
             }
-            return Ok(proc_macro2::TokenStream::new());
+            return Ok((proc_macro2::TokenStream::new(), None));
         }
         let lt = &self.lifetime_param;
         let ty = self.self_ty_with_lifetime(syn::parse_quote! { 'static });
@@ -554,25 +523,46 @@ impl ImplStarlarkValue {
             }
         });
         let Some(constructor) = constructor else {
-            return Ok(quote! {
-                #names_itself
+            return Ok((
+                quote! {
+                    #names_itself
 
-                starlark::type_symbol!(#ty);
-            });
+                    starlark::type_symbol!(#ty);
+                },
+                None,
+            ));
         };
-        let (module, module_name) = constructor_module(constructor, &self.input.self_ty, &ty, lt)?;
+        let (function, function_name) = constructor_function(constructor, &self.input.self_ty, lt)?;
+        let statics_name =
+            quote::format_ident!("{}_STATICS", function_name.to_string().to_uppercase());
         let name = constructor.sig.ident.to_string();
         let name = name.strip_prefix("r#").unwrap_or(&name);
-        Ok(quote! {
+        let constructor_const = syn::parse_quote! {
+            const CONSTRUCTOR: std::option::Option<starlark::__derive_refs::NativeConstructor> =
+                std::option::Option::Some(starlark::__derive_refs::NativeConstructor::new(
+                    #function_name,
+                ));
+        };
+        let symbol = quote! {
             #names_itself
 
-            #module
+            #function
+
+            // The one function value that every `Globals` shares, made from the type's
+            // `CONSTRUCTOR`.
+            starlark::globals_static!(
+                #statics_name = starlark::__derive_refs::set_constructor::<#ty>
+            );
 
             impl starlark::environment::HasTypeSymbol for #ty {
                 const TYPE_SYMBOL: starlark::environment::TypeSymbol =
-                    starlark::environment::TypeSymbol::constructor(#name, #module_name);
+                    starlark::environment::TypeSymbol::constructor(
+                        #name,
+                        |globals| #statics_name.populate(globals),
+                    );
             }
-        })
+        };
+        Ok((symbol, Some(constructor_const)))
     }
 
     fn get_type_value_static(&self) -> syn::Result<syn::ImplItem> {
@@ -615,11 +605,12 @@ impl ImplStarlarkValue {
         Ok(flags)
     }
 
-    /// Find a function with given name.
+    /// Find the function of the trait with given name. A method, an attribute or the
+    /// constructor of that name is not it.
     fn find_fn(&self, name: &str) -> Option<syn::ImplItemFn> {
         self.input.items.iter().find_map(|item| {
             if let syn::ImplItem::Fn(fn_) = item {
-                if fn_.sig.ident == name {
+                if fn_.sig.ident == name && !is_declared_in_block(fn_) {
                     Some(fn_.clone())
                 } else {
                     None
@@ -860,7 +851,7 @@ impl ImplStarlarkValue {
         })?))
     }
 
-    /// Classify `Self`'s generics for `vtable_registration`.
+    /// Classify `Self`'s generics for `alloc_impls`.
     fn generics_shape(&self) -> GenericsShape {
         let lifetimes_only = self
             .input
@@ -882,139 +873,50 @@ impl ImplStarlarkValue {
         }
     }
 
-    /// Emit registrations for vtable lookup. The shape of `Self`'s generics
-    /// determines which instantiations are registered:
-    ///
-    /// | Generics on `Self`                   | AValue (frozen)            | Ty                                                     |
-    /// |--------------------------------------|----------------------------|--------------------------------------------------------|
-    /// | none, e.g. `Foo`                     | `Foo`                      | `Foo`                                                  |
-    /// | lifetimes only, e.g. `Foo<'v>`       | none                       | `Foo<'_>`                                              |
-    /// | lifetimes only + `frozen_vtable`     | `Foo<'static>`             | `Foo<'_>`                                              |
-    /// | otherwise (const or type params)     | none: the caller registers each instantiation manually |
-    ///
-    /// The lifetimes-only row is the shape both of a type that freezes to a different type
-    /// and of one that is its own frozen form; only the flag tells them apart.
-    /// For the first two rows, `skip_vtable` drops all registrations and
-    /// `no_freeze` the AValue one.
-    ///
-    /// `is_special` (user-defined `fn is_special`) suppresses the AValue vtable
-    /// emit — the user is expected to register AValue externally.
-    fn vtable_registration(&self) -> syn::Result<Option<proc_macro2::TokenStream>> {
-        let is_special = self.has_fn("is_special");
-        let shape = self.generics_shape();
-        let frozen_vtable_err = |msg: &str| Err(syn::Error::new_spanned(&self.input.self_ty, msg));
-
-        match (shape, self.attrs.vtable) {
-            (GenericsShape::Other, VtableMode::Frozen) => frozen_vtable_err(
-                "`frozen_vtable` needs a self type that is concrete apart from lifetimes; \
-                 register the frozen instantiations with `register_simple_vtable_entry!`",
-            ),
-            (GenericsShape::Other, _) => Ok(None),
-            (GenericsShape::None, VtableMode::Frozen) => frozen_vtable_err(
-                "`frozen_vtable` is redundant: a type without lifetime parameters is \
-                 registered as its own frozen form by default",
-            ),
-            (GenericsShape::LifetimesOnly, VtableMode::Frozen) => {
-                if is_special {
-                    return frozen_vtable_err(
-                        "`frozen_vtable` cannot be combined with a custom `is_special`, \
-                         whose `AValue` vtable is registered externally",
-                    );
-                }
-                Ok(Some(self.emit_frozen_vtable_for_lifetimes_only()))
-            }
-            (_, VtableMode::Skip) => Ok(None),
-            (_, VtableMode::TyOnly) | (GenericsShape::LifetimesOnly, VtableMode::Default) => {
-                // Statics can't carry a real `'v`, so the Ty registration elides the
-                // lifetimes to `'_`.
-                let elided = self.self_ty_with_lifetime(syn::parse_quote! { '_ });
-                Ok(Some(quote! {
-                    starlark::register_ty_starlark_value!(#elided);
-                }))
-            }
-            (GenericsShape::None, VtableMode::Default) => {
-                let frozen_ty = (*self.input.self_ty).clone();
-                Ok(Some(self.emit_frozen_avalue_vtable_and_ty_vtable(
-                    is_special, &frozen_ty,
-                )))
-            }
+    /// Refuses an `alloc = ...` or a `no_freeze` that would be ignored.
+    fn check_alloc(&self) -> syn::Result<()> {
+        let ignored = !matches!(self.attrs.alloc, AllocMode::Default | AllocMode::ByHand);
+        if ignored && self.has_fn("is_special") {
+            return Err(syn::Error::new_spanned(
+                &self.input.self_ty,
+                "`alloc = ...` and `no_freeze` do nothing next to a custom `is_special`: a \
+                 special type has its own allocation",
+            ));
         }
-    }
-
-    /// Emit AValue vtable + Ty vtable registrations for the frozen form.
-    /// AValue is suppressed when the user supplies a custom `is_special`.
-    fn emit_frozen_avalue_vtable_and_ty_vtable(
-        &self,
-        is_special: bool,
-        frozen_ty: &syn::Type,
-    ) -> proc_macro2::TokenStream {
-        let avalue = if is_special {
-            proc_macro2::TokenStream::new()
-        } else {
-            quote! {
-                starlark::register_simple_vtable_entry!(#frozen_ty);
-                unsafe impl starlark::__derive_refs::VtableRegistered for #frozen_ty {}
-            }
-        };
-        quote! {
-            #avalue
-            starlark::register_ty_starlark_value!(#frozen_ty);
-        }
-    }
-
-    /// Emit the registrations for a lifetimes-only `Self` that is its own frozen form.
-    fn emit_frozen_vtable_for_lifetimes_only(&self) -> proc_macro2::TokenStream {
-        let frozen_ty = self.self_ty_with_lifetime(syn::parse_quote! { 'static });
-        let elided_ty = self.self_ty_with_lifetime(syn::parse_quote! { '_ });
-        let self_ty = &self.input.self_ty;
-        let (impl_generics, _, where_clause) = self.input.generics.split_for_impl();
-        // The vtable entry is keyed by a lifetime-erased type id, so registering the
-        // `'static` instantiation serves the frozen form at every heap lifetime, which is
-        // what justifies making the `VtableRegistered` promise for all of them.
-        quote! {
-            starlark::register_simple_vtable_entry!(#frozen_ty);
-            unsafe impl #impl_generics starlark::__derive_refs::VtableRegistered for #self_ty #where_clause {}
-            starlark::register_ty_starlark_value!(#elided_ty);
-        }
+        Ok(())
     }
 
     /// The `AllocRepresentation` and `AllocFrozenRepresentation` impls for `Self`, from
-    /// `alloc = ...`, or failing that from the same shape and flags as the vtable
-    /// registration: a type without lifetimes is simple, one with lifetimes is complex, a
-    /// `frozen_vtable` type is a frozen form, `no_freeze` and `is_special` say what they say.
-    /// `skip_vtable` on a type without lifetimes is an unfrozen type whose frozen form is
-    /// another type, so it is complex too.
+    /// `alloc = ...` or `no_freeze`, or failing that from the shape of `Self`'s generics: a
+    /// type without lifetimes is simple, and one with lifetimes is complex. A block that is
+    /// generic over a type gets nothing unless it says `alloc = ...`, and neither does a
+    /// type with a custom `is_special`.
     fn alloc_impls(&self) -> proc_macro2::TokenStream {
         if self.impl_of == ImplOf::Type || self.has_fn("is_special") {
             return proc_macro2::TokenStream::new();
         }
         let mode = match self.attrs.alloc {
-            AllocMode::Default => match (self.generics_shape(), self.attrs.vtable) {
-                (GenericsShape::Other, _) => return proc_macro2::TokenStream::new(),
-                (GenericsShape::None, VtableMode::Default) => AllocMode::Simple,
-                (GenericsShape::None, VtableMode::Skip)
-                | (GenericsShape::LifetimesOnly, VtableMode::Default | VtableMode::Skip) => {
-                    AllocMode::Complex
-                }
-                (_, VtableMode::TyOnly) => AllocMode::ComplexNoFreeze,
-                (_, VtableMode::Frozen) => AllocMode::Frozen,
+            AllocMode::Default => match self.generics_shape() {
+                GenericsShape::Other => return proc_macro2::TokenStream::new(),
+                GenericsShape::None => AllocMode::Simple,
+                GenericsShape::LifetimesOnly => AllocMode::Complex,
             },
             mode => mode,
         };
         let (unfrozen, frozen): (Option<syn::Ident>, bool) = match mode {
             AllocMode::ByHand => return proc_macro2::TokenStream::new(),
             AllocMode::Simple => (Some(syn::parse_quote!(alloc_simple)), true),
-            AllocMode::Complex => (
-                Some(syn::parse_quote!(alloc_complex)),
-                self.attrs.vtable == VtableMode::Frozen,
-            ),
+            AllocMode::Complex => (Some(syn::parse_quote!(alloc_complex)), false),
+            AllocMode::ComplexAndFrozen => (Some(syn::parse_quote!(alloc_complex)), true),
             AllocMode::ComplexNoFreeze => (Some(syn::parse_quote!(alloc_complex_no_freeze)), false),
             AllocMode::Frozen => (None, true),
             AllocMode::Default => unreachable!(),
         };
         // The impl's own `where` clause is not copied: a `where Self: ProvidesStaticType<'v>`
         // would make the static type opaque inside the impl and fail the `for<'a>` bound of
-        // `alloc_simple`, and a type with only lifetime parameters needs no clause here.
+        // `alloc_simple`, and a type with only lifetime parameters needs no clause here. A
+        // block that is generic over a type carries what its allocation needs as bounds on
+        // its parameters.
         let lt = &self.lifetime_param;
         let params = &self.input.generics.params;
         let self_ty = &self.input.self_ty;
@@ -1073,12 +975,29 @@ impl ImplStarlarkValue {
     /// what the typed methods say about the type.
     fn type_impl(&self, items: Vec<syn::ImplItem>) -> syn::Result<proc_macro2::TokenStream> {
         let lt = &self.lifetime_param;
-        let (get_items, mut items): (Vec<syn::ImplItem>, Vec<syn::ImplItem>) =
-            items.into_iter().partition(is_get_item);
-        let type_expr_impl = self.type_expr_impl(get_items)?;
+        let (type_expr_items, mut items): (Vec<syn::ImplItem>, Vec<syn::ImplItem>) =
+            items.into_iter().partition(is_type_expr_item);
+        let type_expr_impl = self.type_expr_impl(type_expr_items)?;
         let constructor = take_constructor(&mut items)?;
-        let symbol = self.type_symbol(constructor.as_ref())?;
+        let (symbol, constructor_const) = self.type_symbol(constructor.as_ref())?;
+        let members = take_members(&mut items);
         let memberships = take_memberships(&mut items)?;
+        let (own_table, own) = if members.is_empty() {
+            (None, None)
+        } else {
+            if self.generics_shape() == GenericsShape::Other {
+                return Err(syn::Error::new_spanned(
+                    &members[0].sig.ident,
+                    "a block that is generic over a type cannot have methods written in it: a \
+                     table of members is a `static`. Write them as a `#[starlark_methods]` \
+                     table and name it with `methods = ..`",
+                ));
+            }
+            let static_ty = self.self_ty_with_lifetime(syn::parse_quote! { 'static });
+            let (table, name) = members_table(&members, &self.input.self_ty, &static_ty, lt)?;
+            (Some(table), Some(name))
+        };
+        let (before, members_const) = self.methods(own.as_ref())?;
         let mut always_hashes = None;
         let mut typed = TypedMethods::new();
         for item in &mut items {
@@ -1132,8 +1051,9 @@ impl ImplStarlarkValue {
             0..0,
             [self.const_type()?, self.get_type_value_static()?]
                 .into_iter()
-                .chain(self.methods().1)
-                .chain(self.get_type_starlark_repr()?)
+                .chain(self.const_docs()?)
+                .chain(constructor_const)
+                .chain(members_const)
                 .chain(self.attr_ty()?)
                 .chain(self.bit_or()?)
                 .chain(self.bin_op_signatures(&typed))
@@ -1157,8 +1077,9 @@ impl ImplStarlarkValue {
             }
         }
         let memberships = memberships_impl(&memberships, &self.input, lt);
-        let before = self.methods().0;
         Ok(quote! {
+            #own_table
+
             #before
 
             #symbol
@@ -1254,7 +1175,6 @@ impl ImplStarlarkValue {
 const WITHOUT_RECEIVER: &[&str] = &[
     "get",
     "get_type_value_static",
-    "get_type_starlark_repr",
     "attr_ty",
     "bin_op_signatures",
     "rbin_op_signatures",
@@ -1278,21 +1198,15 @@ fn derive_starlark_value_impl(
 
     if impl_starlark_value.impl_of == ImplOf::Type {
         // A type whose representations are elsewhere: nothing is allocated as it, so there is
-        // no vtable to register and nothing to unpack.
-        if impl_starlark_value.attrs.vtable != VtableMode::Default {
+        // nothing to say about allocation and nothing to unpack.
+        if impl_starlark_value.attrs.alloc != AllocMode::Default {
             return Err(syn::Error::new_spanned(
                 &input.self_ty,
-                "an `impl StarlarkType` takes only `type = ...`; vtable registration is the \
-                 representations'",
+                "an `impl StarlarkType` takes no `alloc = ...` and no `no_freeze`; how a value \
+                 is allocated is the representations'",
             ));
         }
-        let type_impl = impl_starlark_value.type_impl(input.items.clone())?;
-        let union_payload = if impl_starlark_value.attrs.type_expr_by_hand {
-            None
-        } else {
-            Some(impl_starlark_value.union_payload_is_self())
-        };
-        return Ok(quote! { #type_impl #union_payload });
+        return impl_starlark_value.type_impl(input.items.clone());
     }
 
     let (rep_items, ty_items): (Vec<syn::ImplItem>, Vec<syn::ImplItem>) = input
@@ -1305,7 +1219,7 @@ fn derive_starlark_value_impl(
         .any(|item| matches!(item, syn::ImplItem::Type(t) if t.ident == "Type"));
 
     let please_use_starlark_type_macro = impl_starlark_value.please_use_starlark_type_macro()?;
-    let vtable_registration = impl_starlark_value.vtable_registration()?;
+    impl_starlark_value.check_alloc()?;
     let alloc_impls = impl_starlark_value.alloc_impls();
     let mut rep_impl = input.clone();
     rep_impl.items = rep_items;
@@ -1339,8 +1253,6 @@ fn derive_starlark_value_impl(
         return Ok(quote! {
             #rep_impl
 
-            #vtable_registration
-
             #alloc_impls
         });
     }
@@ -1361,8 +1273,6 @@ fn derive_starlark_value_impl(
         #type_impl
 
         #rep_impl
-
-        #vtable_registration
 
         #alloc_impls
     })

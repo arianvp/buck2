@@ -4,6 +4,9 @@ Timeline GUI and headless analyses for buck2 builds, over the action
 trace and real dependency graph captured by the event-log dependency
 recorder (`buck2 build --log-action-graph`, `buck2 log graph`).
 
+New to retrace? Start with [Getting started](docs/getting-started.md). In the
+window, the **Help** menu has that page, this manual and the reference documents.
+
 `--json=cp-rank` ranks conditional action-removal savings (share-of-CP is not
 savings: elimination only helps until the shadow path binds), and
 `--simulate=NAME|node:N [--scale=F]` replays one action's what-if. An exact name
@@ -15,7 +18,13 @@ execution-admission wait removed. In the GUI, right-click a CP-walker
 strip bar or table row to simulate that step at 75/50/25%, removed, or
 as a cache hit (lookup only; offered when the step recorded a
 cache-lookup time); the walker's Savings column ranks steps by true CP
-sensitivity.
+sensitivity. The bar under the walker's table shows what the path's stage
+counters add up to. The wheel zooms it and a drag pans it, as on the strip; a
+piece shows its name once it is wide enough to hold it, and its hover text has
+what the path's steps recorded for it: CPU time for execution, bytes for the
+transfers. Each number says which steps it is from, by where they ran. The log
+has CPU time only for a command that ran on a remote worker, and a cache hit or a
+file Buck2 wrote itself ran no command at all.
 
 `docs/contract.md` holds the honesty rules every emitted number follows,
 and `docs/stages.md`
@@ -92,13 +101,40 @@ explicitly opt-in, renderer-specific pixel suite.
 
 retrace ingests buck2 event logs itself — give it a log file, a
 Command ID (the UUID buck2 prints), or `--last` for the newest
-local log:
+local log. Run from a terminal with nothing else, it opens the window on
+a table of the checkout's recent commands to pick from:
 
+    retrace                        # pick one of this checkout's recent commands
     retrace <trace-id>             # fetch, convert, open the window
     retrace BUILD.pb.zst --json=critical-path
     retrace ingest --last --out=$DIR   # headless: for build pipelines
 
-**Open → Command ID** also accepts queries, targets, audit, test and other
+Each row has when the command started, who ran it where the log says, its subcommand,
+how it ended and how long it took, its Command ID, its targets and mode, the size of its
+log and the directory it was started in. Its options are left out of the table. A click
+on a heading puts the table in that column's order. The button beside the Command and
+Outcome headings chooses which of their values are listed. Commands
+buck2 runs for its own housekeeping, such as `clean-stale`, are left out until the box
+searches for them.
+Typing in the box above the table narrows it to the commands the text is found in,
+by command line or Command ID. The box also opens what is not listed: a Command ID,
+a link with a Command ID in it, or the path of a log or trace. **Enter** opens what the
+box names, or the one command the text leaves in the table. Once a command is
+open, the same list is under **Open → Commands…**. `--last` shows the list
+instead of opening the newest command when that command ran no actions.
+
+A build of retrace that has a record of commands to ask lists more than this checkout's logs.
+The table also has the commands you ran in the last week that have no log in this checkout,
+on any machine, each with its machine and checkout under "Started in". There, **Enter** in
+the box searches everyone's commands for the words in it: in the command line, or as the
+user, the machine or the Command ID. The line above the table says what the table shows and
+what Enter does next: once the table shows what a search found, Enter opens the one command
+left. Where the record knows people by name, two or three words in a row can also be
+the first and last name of who ran a command, and the list says who it read them as.
+A command from elsewhere has no log on this machine, and opening it fetches the log.
+The open-source build has no such record, and lists local logs only.
+
+**Open → Commands…** also accepts queries, targets, audit, test and other
 invocations. When no completed actions were recorded, the main window shows
 a command profile: identity and outcome, a bounded terminal diagnostic when
 available, lifecycle/phase hotspots, Buck's reported path and daemon resource
@@ -121,9 +157,11 @@ but no graph (an earlier graph for that build is removed). The viewer forms defa
 `~/.cache/retrace` (never the
 working directory — `retrace --last` runs from inside a repo); the
 explicit `retrace ingest` verb defaults to `.`, like any exporter.
-That is the long-term record: buck2 keeps
-only the newest few local logs and the uploaded copy has a TTL, while
-these artifacts persist for later or batch analysis. A trace id that
+buck2 keeps
+only the newest few local logs and the uploaded copy has a TTL, so these
+artifacts can outlast the log they came from, for as long as the cache's size
+limit (below) leaves them. For a record to keep, convert with
+`retrace ingest --out=DIR`: a directory named that way is never trimmed. A trace id that
 is no longer local is fetched from the same store `buck2 log show
 --trace-id` reads. The reader dispatches on the dep-capture schema
 version stamped in the log and refuses unsupported versions by name. Logs
@@ -150,9 +188,16 @@ so validation there reads those files even on a cache hit. Hashing is cancellabl
 Older outputs without a receipt need one conversion to establish safe automatic
 reuse; opening their trace JSON directly still works. `retrace ingest LOG
 --out=DIR` always reconverts and refreshes the receipt. These files have no
-Retrace TTL or automatic size eviction and survive exiting or interrupting the
-viewer. An external cache cleaner may remove them. A per-command writer lock
-serializes publication and cache validation across processes. Publication still
+Retrace TTL and survive exiting or interrupting the viewer. The cache has a size
+limit: 10 GiB, unless `[cache] max_gb` in the settings file says otherwise (0 is
+no limit). When a command is opened into the cache and the cache is over the
+limit, the least recently used commands are removed. A command that a retrace has
+on screen, or is converting or downloading, is never removed; if that leaves the
+cache over its limit, retrace says so. **Open → Local
+cache…** lists what the cache holds and removes commands by hand. An external
+cache cleaner may also remove them. A per-command writer lock
+serializes publication and cache validation across processes, and a lock on the
+whole cache lets one retrace at a time remove from it. Publication still
 uses multiple renames; matching generation stamps detect interrupted writes.
 
 Remote Command ID downloads and remote command-metadata lookup use Meta-only
@@ -211,9 +256,9 @@ change huge-page policy or any system-wide memory setting.
 
 ## Sequential critical-path experiments
 
-In **Analysis → Critical Path**, right-click a strip segment or table row and
-choose **Cascade…** below **Simulate as cache hit**. The companion window
-starts from the current manual overrides and
+In **Critical path** (a button on the menu bar, also under **Analysis**), right-click a
+strip segment or table row and choose **Cascade…** below **Simulate as cache hit**. The
+companion window starts from the current manual overrides and
 repeats up to 20 times: find the current critical path, set its longest
 positive-duration action to zero, and recompute the path. It chooses from the
 new path at every step, not the original top 20 actions or the 20 actions with
@@ -259,11 +304,28 @@ when comparing it with a GUI cascade.
   lane, without clearing filters or selection.
 - **F** fits time; **Shift+F** fits both time and lanes.
 
+## Window title and version
+
+The title bar names the command on screen by its Command ID, the UUID that buck2
+gives every command, and then by its targets:
+`retrace — b3a1820a-d7e2-42e9-a266-b15533946c01 — //a:a, //b:b`. A command that
+recorded no targets is named by the file it was read from.
+
+`retrace --version` says which build of retrace a program is, for example
+`retrace build a9993e364706`. The digits are the first twelve of the SHA-1 of the
+file that holds retrace's code, which `shasum` or `sha1sum` prints for the same
+file. That file is the program file, except in a build that keeps the code in a
+shared library, as Buck's development modes do; such a build is known by the
+library. A build that was given its source revision at compile time, in
+`BUCK_SCM_REV` or `VERGEN_GIT_SHA`, prints that revision instead. In the window,
+**Help → About retrace** shows the same for the program that is running.
+
 ## Settings
 
 Retrace reads an optional TOML file at startup: `$RETRACE_CONFIG` if set,
 otherwise `retrace/config.toml` in the platform's config directory
-(`~/.config/retrace/` on Linux). It sets colours (`[colors.class]`,
+(`~/.config/retrace/` on Linux, `~/Library/Application Support/retrace/` on
+macOS). It sets colours (`[colors.class]`,
 `[colors.stage]`, `[colors.ui]`), view defaults (`[appearance]`,
 `[behavior]`) and where the command profile's build link goes:
 
@@ -273,6 +335,22 @@ otherwise `retrace/config.toml` in the platform's config directory
 
 Without a `build` setting, a Meta build links to the Buck UI and an
 open-source build shows no link.
+
+For people with a colour-vision deficiency there is a ready-made palette:
+
+    [colors]
+    scheme = "colorblind"
+
+It recolours the action classes, the stages, failure and success with hues that
+stay apart without red-green or blue-yellow vision, and greys that differ in
+lightness. Execution gets one colour of its own in every stage bar; in the
+built-in palette one action's execution takes the action's class colour. A
+colour set by name in the same file is applied over the scheme.
+
+The size limit of the local cache, in GiB (0 is no limit):
+
+    [cache]
+    max_gb = 10
 
 For headless action evidence, use `--json=action-detail --action=EXACT_NAME`
 or `--action=action:N` with a selected trace action index. It reads one bounded

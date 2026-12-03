@@ -90,6 +90,7 @@ use buck2_execute::re::ttl_refresh::ReChecker;
 use buck2_execute::re::ttl_refresh::StandaloneTtlRefreshCounters;
 use buck2_execute::re::ttl_refresh::TtlRefresher;
 use buck2_execute_impl::executors::local::ForkserverAccess;
+use buck2_execute_impl::executors::worker::WorkerPool;
 use buck2_execute_impl::materializers::deferred::AccessTimesUpdates;
 use buck2_execute_impl::materializers::deferred::DeferredMaterializer;
 use buck2_execute_impl::materializers::deferred::DeferredMaterializerConfigs;
@@ -415,6 +416,11 @@ pub struct RepoState {
     /// Resource-pressure thresholds for automatic idle page-out, selected for this tenant's
     /// isolation. `None` disables automatic idle page-out for this tenant.
     pub(crate) page_out_on_idle: Option<PageOutThresholds>,
+
+    /// The worker pool of the commands that keep persistent workers across commands
+    /// (`buck2.persistent_workers_across_commands`). The first such command creates it.
+    #[allocative(skip)]
+    shared_worker_pool: parking_lot::Mutex<Option<Arc<WorkerPool>>>,
 }
 
 struct TenantStateInit<'a> {
@@ -586,34 +592,7 @@ impl TenantState {
         let fs = paths.project_root().clone();
         let cells = &legacy_cells.cell_resolver;
 
-        let default_digest_algorithm =
-            buck2_env!("BUCK_DEFAULT_DIGEST_ALGORITHM", type=DigestAlgorithmFamily)?;
-
-        let default_digest_algorithm = default_digest_algorithm.unwrap_or_else(|| {
-            if is_open_source() {
-                DigestAlgorithmFamily::Sha256
-            } else {
-                DigestAlgorithmFamily::Sha1
-            }
-        });
-
-        let digest_algorithms = init_ctx
-            .daemon_startup_config
-            .startup_options
-            .digest_algorithms
-            .as_ref()
-            .map(|algos| {
-                algos
-                    .split(',')
-                    .map(DigestAlgorithmFamily::from_str)
-                    .collect::<Result<_, _>>()
-            })
-            .transpose()
-            .buck_error_context("Invalid digest_algorithms")?
-            .unwrap_or_else(|| vec![default_digest_algorithm])
-            .into_iter()
-            .map(convert_algorithm_kind)
-            .collect::<Result<Vec<_>, _>>()?;
+        let digest_algorithms = digest_algorithms(&init_ctx.daemon_startup_config)?;
 
         let preferred_source_algorithm = init_ctx
             .daemon_startup_config
@@ -907,6 +886,7 @@ impl TenantState {
             .await?;
 
         let dep_file_cache = create_dep_file_cache();
+        eviction_gate.add_dep_files(&dep_file_cache);
 
         let file_watcher = if init_ctx.in_process
             && root_config
@@ -1063,6 +1043,7 @@ impl TenantState {
                 .unwrap_or_else(RolloutPercentage::never)
                 .roll(),
             page_out_on_idle,
+            shared_worker_pool: parking_lot::Mutex::new(None),
         });
 
         #[cfg(fbcode_build)]
@@ -1101,6 +1082,23 @@ impl TenantState {
 }
 
 impl RepoState {
+    /// The worker pool kept across the commands of this repo, with a command's settings applied.
+    pub(crate) fn shared_worker_pool(
+        &self,
+        graceful_shutdown_timeout_s: Option<u32>,
+        idle_timeout: Duration,
+    ) -> Arc<WorkerPool> {
+        let pool = self
+            .shared_worker_pool
+            .lock()
+            .get_or_insert_with(|| {
+                WorkerPool::across_commands(graceful_shutdown_timeout_s, idle_timeout)
+            })
+            .dupe();
+        pool.begin_command(graceful_shutdown_timeout_s, idle_timeout);
+        pool
+    }
+
     fn create_materializer(
         disk_state_core: bool,
         fs: ProjectRoot,
@@ -1167,6 +1165,8 @@ struct TenantStateRegistry {
     eviction_reasons: StdMutex<BuckMutMap<TenantKey, String>>,
     /// Under daemon sharing a command must name a registered tenant generation.
     unidaemon: bool,
+    #[allocative(skip)]
+    runtime: Handle,
 }
 
 /// A tenant generation in the registry whose state has not been initialized by the caller yet.
@@ -1285,7 +1285,11 @@ impl TenantStateRegistry {
             .cloned()
     }
 
-    async fn new(initial_tenant: Arc<TenantState>, unidaemon: bool) -> buck2_error::Result<Self> {
+    async fn new(
+        initial_tenant: Arc<TenantState>,
+        unidaemon: bool,
+        runtime: Handle,
+    ) -> buck2_error::Result<Self> {
         let spec = TenantSpec::from_tenant_paths(&initial_tenant.repo.paths);
         let disk_ownership = initial_tenant.disk_ownership.clone();
         let entry = Arc::new(TenantStateSlot::new(
@@ -1314,6 +1318,7 @@ impl TenantStateRegistry {
             evictions: StdMutex::new(BuckMutMap::default()),
             eviction_reasons: StdMutex::new(BuckMutMap::default()),
             unidaemon,
+            runtime,
         })
     }
 
@@ -1453,16 +1458,11 @@ impl TenantStateRegistry {
                 let disk_ownership = entry.disk_ownership.clone();
                 let cancellation = entry.cancellation.clone();
                 let identity = entry.identity.dupe();
-                let (initialize, _) =
-                    entry
-                        .cancellation
-                        .spawn(&Handle::current(), move |context| {
-                            context
-                                .critical_section(move || {
-                                    create(disk_ownership, cancellation, identity)
-                                })
-                                .boxed()
-                        });
+                let (initialize, _) = entry.cancellation.spawn(&self.runtime, move |context| {
+                    context
+                        .critical_section(move || create(disk_ownership, cancellation, identity))
+                        .boxed()
+                });
                 let state = initialize.await.map_err(|error| {
                     buck2_error!(
                         ErrorTag::Input,
@@ -2593,6 +2593,7 @@ impl DaemonState {
                 Some(invocation_paths.re_logs_dir()?),
                 invocation_paths.daemon_working_dir()?,
                 init_ctx.daemon_startup_config.startup_options.paranoid,
+                digest_algorithms(&init_ctx.daemon_startup_config)?,
             ));
             let shared_stash = unidaemon
                 .then(|| -> buck2_error::Result<_> {
@@ -2657,7 +2658,9 @@ impl DaemonState {
                 .daemon_buck_settings()
                 .package_visibility
                 .default_intersection();
-            let tenants = TenantStateRegistry::new(tenant, unidaemon).await?;
+            let tenants =
+                TenantStateRegistry::new(tenant, unidaemon, tenant_state_factory.runtime.clone())
+                    .await?;
             let data = Arc::new(DaemonStateData {
                 tenants,
                 tenant_state_factory,
@@ -2860,6 +2863,40 @@ impl DaemonState {
 
         Ok(())
     }
+}
+
+/// The algorithms the daemon digests content with, which its startup configuration decides:
+/// every tenant of a daemon digests the same way.
+fn digest_algorithms(
+    startup_config: &DaemonStartupConfig,
+) -> buck2_error::Result<Vec<DigestAlgorithm>> {
+    let default_digest_algorithm =
+        buck2_env!("BUCK_DEFAULT_DIGEST_ALGORITHM", type=DigestAlgorithmFamily)?;
+
+    let default_digest_algorithm = default_digest_algorithm.unwrap_or_else(|| {
+        if is_open_source() {
+            DigestAlgorithmFamily::Sha256
+        } else {
+            DigestAlgorithmFamily::Sha1
+        }
+    });
+
+    startup_config
+        .startup_options
+        .digest_algorithms
+        .as_ref()
+        .map(|algos| {
+            algos
+                .split(',')
+                .map(DigestAlgorithmFamily::from_str)
+                .collect::<Result<_, _>>()
+        })
+        .transpose()
+        .buck_error_context("Invalid digest_algorithms")?
+        .unwrap_or_else(|| vec![default_digest_algorithm])
+        .into_iter()
+        .map(convert_algorithm_kind)
+        .collect()
 }
 
 fn convert_algorithm_kind(kind: DigestAlgorithmFamily) -> buck2_error::Result<DigestAlgorithm> {

@@ -1735,7 +1735,7 @@ def _compute_common_args(
         "--crate-type={}".format(crate_type.value),
         "-Crelocation-model={}".format(params.reloc_model.value),
         "--edition={}".format(edition),
-        "-Cmetadata={}".format(_metadata(ctx.label, is_rustdoc_test)[0]),
+        "-Cmetadata={}".format(_metadata(ctx, is_rustdoc_test)[0]),
         # JSON diagnostics are for `rustc_action.py`; commands run at test time
         # print rendered text directly.
         ["--error-format=json", "--json=diagnostic-rendered-ansi"] if not (is_rustdoc_test or is_miri_run) else [],
@@ -1744,7 +1744,9 @@ def _compute_common_args(
         split_debuginfo_flags,
         compile_ctx.sysroot_args,
         _panic_flags(toolchain_info),
-        ["-Zsanitizer={}".format(toolchain_info.sanitizer.value)] if toolchain_info.sanitizer else [],
+        # A proc macro runs inside rustc, so sanitizing it has no effect, and
+        # rustc rejects `-Zsanitizer` for proc-macro crates since 1.100.
+        ["-Zsanitizer={}".format(toolchain_info.sanitizer.value)] if toolchain_info.sanitizer and crate_type != CrateType("proc-macro") else [],
         ["-Cprofile-generate={}".format(toolchain_info.pgo_generate_dir), "-Zno-profiler-runtime"]
         if toolchain_info.pgo_generate_dir and toolchain_info.explicit_sysroot_deps and toolchain_info.explicit_sysroot_deps.core
         else [],
@@ -1807,8 +1809,8 @@ def _host_agnostic_proc_macro(crate_type: CrateType, emit: Emit, is_rustdoc_test
 # Returns the crate's `-Cmetadata` and a hash of it. The hash is added to the
 # filename to give two otherwise identically named crates a lower likelihood
 # of duplicate names, but it doesn't matter if they collide.
-def _metadata(label: Label, is_rustdoc_test: bool) -> (str, str):
-    metadata = crate_metadata(label)
+def _metadata(ctx: AnalysisContext, is_rustdoc_test: bool) -> (str, str):
+    metadata = crate_metadata(ctx)
 
     if is_rustdoc_test:
         metadata = "doctest/" + metadata
@@ -1971,7 +1973,7 @@ def _rustc_emit(
         # Don't support profiles with predeclared outputs
         crate_name_and_extra_for_profile = None
     else:
-        extra_hash = "-" + _metadata(ctx.label, False)[1]
+        extra_hash = "-" + _metadata(ctx, False)[1]
         emit_args.add("-Cextra-filename={}".format(extra_hash))
         crate_name_and_extra_for_profile = simple_crate + extra_hash
 
@@ -2747,6 +2749,7 @@ def rust_link_binary(
         opts = link_options(
             binary_links = [LinkArgs(flags = binary_link_args)] if binary_link_args else [],
             links = links,
+            link_weight = compile_ctx.cxx_toolchain_info.linker_info.link_weight,
             link_execution_preference = link_execution_preference,
             # The link is local only so the fbcode linker wrapper can stamp
             # build info from the repo (D115067153); dwp needs no repo and is

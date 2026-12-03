@@ -11,7 +11,7 @@ _XCODE_DATA_FILE_NAME = "xcode_data.json"
 
 XcodeDataInfo = provider(
     fields = {
-        "data": provider_field(typing.Any, default = None),  # {str: _a}
+        "data": provider_field(dict[str, typing.Any] | None, default = None),
     }
 )
 
@@ -51,7 +51,7 @@ XcodeDataInfoKeys = struct(
 )
 
 def generate_xcode_data(
-    ctx: AnalysisContext, rule_type: str, output: Artifact | None, populate_rule_specific_attributes_func: [typing.Callable, None] = None, **kwargs
+    ctx: AnalysisContext, rule_type: str, output: Artifact | None, populate_rule_specific_attributes_func: typing.Callable | None = None, **kwargs
 ) -> (list[DefaultInfo], XcodeDataInfo):
     data = {
         XcodeDataInfoKeys.RULE_TYPE: rule_type,

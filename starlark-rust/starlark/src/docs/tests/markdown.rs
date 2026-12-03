@@ -37,7 +37,6 @@ use crate::docs::multipage::DocModuleInfo;
 use crate::docs::multipage::render_markdown_multipage;
 use crate::environment::Globals;
 use crate::environment::GlobalsBuilder;
-use crate::environment::MethodsBuilder;
 use crate::values::Absent;
 use crate::values::EmptyList;
 use crate::values::Heap;
@@ -242,20 +241,17 @@ struct Obj;
 
 starlark_simple_value!(Obj);
 
-#[starlark_value(type = "obj", methods = object)]
-impl<'v> StarlarkValue<'v> for Obj {}
-
 /// These are where the module docs go
-#[starlark_module]
-fn object(builder: &mut MethodsBuilder) {
+#[starlark_value(type = "obj")]
+impl<'v> StarlarkValue<'v> for Obj {
     /// Docs for attr1
     #[starlark(attribute)]
-    fn attr1<'v>(this: Value<'v>) -> starlark::Result<String> {
+    fn attr1(this: &Obj) -> starlark::Result<String> {
         Ok("attr1".to_owned())
     }
 
     #[starlark(attribute)]
-    fn attr2<'v>(this: Value<'v>) -> starlark::Result<String> {
+    fn attr2(this: &Obj) -> starlark::Result<String> {
         Ok("attr2".to_owned())
     }
 
@@ -266,18 +262,21 @@ fn object(builder: &mut MethodsBuilder) {
     ///
     /// # Returns
     /// The string 'func1'
-    fn func1<'v>(this: Value<'v>, foo: &str) -> anyhow::Result<String> {
+    #[starlark(method)]
+    fn func1(this: &Obj, foo: &str) -> anyhow::Result<String> {
         let _ignore = (this, foo);
         Ok("func1".to_owned())
     }
 
-    fn func2<'v>(this: Value<'v>) -> anyhow::Result<String> {
+    #[starlark(method)]
+    fn func2(this: &Obj) -> anyhow::Result<String> {
         let _ = this;
         Ok("func2".to_owned())
     }
 
     /// Needs to be escaped when rendered in markdown.
-    fn __exported__<'v>(this: Value<'v>) -> anyhow::Result<NoneType> {
+    #[starlark(method)]
+    fn __exported__(this: &Obj) -> anyhow::Result<NoneType> {
         let _ = this;
         Ok(NoneType)
     }
@@ -290,6 +289,45 @@ fn golden_docs_starlark() {
         DocItem::Module(assert::pass_module(STARLARK_CODE).documentation()),
     );
     assert!(!res.contains("_do_not_export"));
+}
+
+const RECORD_AND_ENUM_CODE: &str = r#"
+"""
+A module that makes a record type and an enum type.
+"""
+
+IpAddress = record(host = str, port = field(int, 80))
+
+Color = enum("red", "green")
+
+def connect(to: IpAddress, color: Color) -> None:
+    pass
+"#;
+
+/// The pages of a module that makes a record type and an enum type.
+#[test]
+fn golden_docs_record_and_enum() {
+    let module = assert::pass_module(RECORD_AND_ENUM_CODE).documentation();
+    let pages = render_markdown_multipage(
+        vec![DocModuleInfo {
+            module: &module,
+            name: "module".to_owned(),
+            page_path: "".to_owned(),
+        }],
+        None,
+        false,
+    );
+    assert_eq!(
+        vec!["", "Color", "IpAddress"],
+        pages.keys().sorted().collect::<Vec<_>>()
+    );
+    for (path, page) in pages {
+        let path = if path.is_empty() { "module" } else { &path };
+        golden_test_template(
+            &format!("src/docs/tests/golden/record_and_enum/{path}.golden.md"),
+            &page,
+        );
+    }
 }
 
 #[test]

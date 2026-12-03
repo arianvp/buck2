@@ -81,6 +81,7 @@ use std::ptr;
 use pagable::StaticValue;
 
 use crate::typing::Ty;
+use crate::typing::TyBasic;
 use crate::typing::TyStarlarkValue;
 use crate::typing::predicate::TyPredicate;
 use crate::values::StarlarkTypeExpr;
@@ -215,11 +216,12 @@ pub unsafe trait StarlarkPredicate: for<'v> StarlarkTypeExpr<'v> + 'static {
 
 /// The `Ty` of the predicate type `P`: a named type that is not a union.
 pub fn predicate_ty<P: StarlarkPredicate>() -> Ty {
-    Ty::custom(TyPredicate::new(P::PREDICATE))
+    Ty::basic(TyBasic::Predicate(TyPredicate::new(P::PREDICATE)))
 }
 
 /// Stands for the representation in the type of a [`Membership`] that a vtable holds: the
 /// vtable is of one representation, and its type does not say which.
+#[allow(clippy::empty_enums)]
 pub(crate) enum AnyRepresentation {}
 
 /// A membership of a type in a predicate type, for one representation `R` of the type: the
@@ -390,9 +392,9 @@ fn upstream_handle_out_of_line<'v, P: StarlarkPredicate>(
 ///   order written.
 ///
 /// This declares the marker as a [`StarlarkTypeExpr`](crate::values::StarlarkTypeExpr) whose
-/// `Get` is the handle, makes the handle a parameter binding and a payload of a
-/// `#[derive(UnpackValue)]` union, and gives the marker a function `global()`, the value that
-/// stands for the type in Starlark, to set in a `GlobalsBuilder` under the name.
+/// `Get` is the handle, makes the handle a parameter binding, and gives the marker a
+/// function `global()`, the value that stands for the type in Starlark, to set in a
+/// `GlobalsBuilder` under the name.
 #[macro_export]
 macro_rules! starlark_predicate_type {
     (
@@ -404,6 +406,8 @@ macro_rules! starlark_predicate_type {
     ) => {
         $(#[doc = $docs])*
         $vis struct $marker;
+
+        impl<$lt> $crate::values::type_expr::OpenArm<$lt> for $marker {}
 
         impl<$lt> $crate::values::StarlarkTypeExpr<$lt> for $marker {
             type Get = $handle;
@@ -481,15 +485,6 @@ macro_rules! starlark_predicate_type {
                 get: $handle,
             ) -> ::std::result::Result<Self, ::std::convert::Infallible> {
                 ::std::result::Result::Ok(get)
-            }
-        }
-
-        impl<$lt> $crate::values::type_expr::UnionPayload<$lt> for $handle {
-            type Expr = $marker;
-
-            #[inline]
-            fn from_value(value: $crate::values::Value<$lt>) -> ::std::option::Option<Self> {
-                <$marker as $crate::values::StarlarkTypeExpr<$lt>>::get(value)
             }
         }
 

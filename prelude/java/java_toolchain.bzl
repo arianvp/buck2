@@ -34,6 +34,9 @@ JavaToolchainInfo = provider(
         # have deps.
         "compile_time_read_marker": provider_field(Dependency | None, default = None),
         "compiler_class_to_source_map": provider_field(typing.Any, default = None),
+        # Tool that extracts the ProGuard consumer rules in the jars of source libraries, such as
+        # those annotation processors generate, so that ProGuard applies them. Unset: none.
+        "consumer_proguard_rules_extractor": provider_field(typing.Any, default = None),
         "cp_snapshot_generator": provider_field(typing.Any, default = None),
         "dep_files": provider_field(typing.Any, default = None),
         "fat_jar": provider_field(typing.Any, default = None),
@@ -128,6 +131,9 @@ PrebuiltJarToolchainInfo = provider(
     doc = "prebuilt_jar toolchain info",
     fields = {
         "class_abi_generator": provider_field(typing.Any, default = None),
+        # Tool that extracts the ProGuard consumer rules a jar ships (META-INF/proguard,
+        # META-INF/com.android.tools/proguard) so that release builds apply them. Unset: none.
+        "consumer_proguard_rules_extractor": provider_field(typing.Any, default = None),
         "cp_snapshot_generator": provider_field(typing.Any, default = None),
         "global_code_config": provider_field(typing.Any, default = None),
         "is_bootstrap_toolchain": provider_field(typing.Any, default = None),

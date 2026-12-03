@@ -164,9 +164,12 @@ members = [
   "dice/read_dump",
   "games",
   "gazebo/cmp_any",
+  "gazebo/derive_fields",
   "gazebo/display_container",
   "gazebo/dupe",
   "gazebo/dupe_derive",
+  "gazebo/embed",
+  "gazebo/embed_derive",
   "gazebo/hmap",
   "gazebo/strong_hash",
   "gazebo/strong_hash_derive",
@@ -200,7 +203,7 @@ members = [
   "tools/starlark_fmt",
 ]
 exclude = ["superconsole"]
-resolver = "2"
+resolver = "3"
 
 [workspace.package]
 version = "0.1.0"
@@ -350,6 +353,7 @@ ctor = "1.0.13"
 dashmap = { version = "6.2.1", features = ["rayon", "serde"] }
 debugserver-types = "0.5.0"
 derivative = "2.2"
+derive_fields = { path = "gazebo/derive_fields" }
 derive_more = { version = "2.1.1", features = ["full"] }
 dice = { path = "dice/dice", features = ["pagable"] }
 dice_core = { path = "dice/dice_core" }
@@ -365,6 +369,8 @@ egui = "0.36.2"
 egui_kittest = { version = "0.36.2", features = ["snapshot", "wgpu"] }
 either = "1.19.0"
 elf = "0.8"
+embed = { path = "gazebo/embed", features = ["compact_str", "pagable_dep", "strong_hash"] }
+embed_derive = { path = "gazebo/embed_derive" }
 enum-iterator = "2.3.0"
 enum-map = "3.1.0"
 equivalent = "1.0.3"
@@ -526,6 +532,7 @@ textwrap = { version = "0.16.3", features = ["terminal_size"] }
 thiserror = "2.0.21"
 threadpool = "1.8.1"
 three_billion_instructions = { path = "shed/three_billion_instructions" }
+tikv-jemalloc-ctl = { version = "0.7.0", features = ["stats", "use_std"] }
 tikv-jemallocator = { version = "0.7.0", features = ["stats", "unprefixed_malloc_on_supported_platforms"] }
 tokio = { version = "1.54.1", features = ["full", "test-util", "tracing"] }
 tokio-retry = "0.3.2"
@@ -665,7 +672,6 @@ wrong_self_convention = { level = "allow", priority = -2 }
 bare_trait_objects = { level = "warn", priority = -2 }
 dangling_pointers_from_temporaries = { level = "deny", priority = -2 }
 dead_code = { level = "warn" }
-dependency_on_unit_never_type_fallback = { level = "deny", priority = -2 }
 ellipsis_inclusive_range_patterns = { level = "warn", priority = -2 }
 incomplete_features = { level = "deny", priority = -2 }
 let_underscore_drop = { level = "warn" }

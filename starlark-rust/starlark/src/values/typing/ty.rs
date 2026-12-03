@@ -39,6 +39,7 @@ use crate::values::Value;
     StarlarkPagablePanic
 )]
 #[display("type")]
+#[allow(clippy::empty_enums)]
 pub enum AbstractType {}
 
 #[starlark_value(type = "type")]
@@ -61,7 +62,7 @@ impl<'v> StarlarkValue<'v> for AbstractType {
         Ok(a.get_type_value().at())
     }
 
-    fn get_type_starlark_repr() -> Ty {
+    fn starlark_type_repr() -> Ty {
         Ty::basic(TyBasic::Type)
     }
 
@@ -82,6 +83,85 @@ mod tests {
         assert::is_false("isinstance(1, type)");
         assert::is_true("isinstance(list[str], type)");
         assert::is_true("isinstance(eval_type(list), type)");
+    }
+
+    /// What a program sees of the global that names a type with a constructor.
+    #[test]
+    fn test_global_of_a_type_with_a_constructor() {
+        assert::eq("'function'", "type(str)");
+        assert::eq("'function'", "type(list)");
+        assert::fail("str + 1", "not supported for types `function` and `int`");
+        assert::is_false("hasattr(str, 'type')");
+        assert::eq("'string'", "str.type");
+        assert::eq("['type']", "dir(str)");
+        assert::eq("'str'", "repr(str)");
+        assert::eq("'list'", "str(list)");
+        assert::is_true("str == str");
+        assert::is_false("str == list");
+        assert::is_false("str == len");
+        assert::eq("1", "{str: 1}[str]");
+        assert::is_true("isinstance(str, type)");
+        assert::eq("'list[int]'", "repr(list[int])");
+        assert::eq("'int | str'", "repr(int | str)");
+        assert::eq("'str'", "repr(eval_type(str))");
+        assert::eq("'1'", "f = str\nf(1)");
+        assert::is_true("bool(str)");
+    }
+
+    /// A function is not a type anywhere a type is written.
+    #[test]
+    fn test_function_is_not_a_type() {
+        assert::is_true("isinstance(len, type)");
+        assert::is_false("hasattr(len, 'type')");
+        assert::eq("[]", "dir(len)");
+        assert::fail(
+            "len.type",
+            "Object of type `function` has no attribute `type`",
+        );
+        assert::fail(
+            "eval_type(len)",
+            "Type `len` is not a valid type annotation",
+        );
+        assert::fail("len | int", "LHS is not a type");
+        assert::fail(
+            "len[int]",
+            "Operation `[]` not supported on type `function`",
+        );
+        assert::fail(
+            "def f(x: len): pass",
+            "Type `len` is not a valid type annotation",
+        );
+        assert::fail(
+            "isinstance(1, len)",
+            "Type `len` is not a valid type annotation",
+        );
+    }
+
+    /// What a type object answers to `[]`.
+    #[test]
+    fn test_type_parameters() {
+        assert::eq("'list[int]'", "repr(list[int])");
+        assert::eq("'set[int]'", "repr(set[int])");
+        assert::eq("'(int,)'", "repr(tuple[int])");
+        assert::eq("'(int, str)'", "repr(tuple[int, str])");
+        assert::eq("'tuple[int, ...]'", "repr(tuple[int, ...])");
+        assert::eq("'dict[str, int]'", "repr(dict[str, int])");
+        assert::fail(
+            "str[int]",
+            "Operation `[]` not supported on type `function`",
+        );
+        assert::fail(
+            "dict[int]",
+            "Operation `[]` not supported on type `function`",
+        );
+        assert::fail(
+            "list[int, str]",
+            "Operation `[,]` not supported on type `function`",
+        );
+        assert::fail(
+            "str[int, str]",
+            "Operation `[,]` not supported on type `function`",
+        );
     }
 
     #[test]

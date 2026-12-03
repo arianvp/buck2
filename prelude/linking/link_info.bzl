@@ -764,7 +764,7 @@ def create_merged_link_info_for_propagation(ctx: AnalysisContext, xs: list[Merge
         swiftmodules = swiftmodules if swiftmodules != None else _EMPTY_SWIFTMODULE_LINKABLE_BY_STRATEGY,
     )
 
-def get_link_info(infos: LinkInfos, prefer_stripped: bool = False, prefer_optimized: bool = False) -> LinkInfo:
+def get_link_info(infos: LinkInfos, prefer_stripped: bool = False, prefer_flavor: TransformationKind | None = None) -> LinkInfo:
     """
     Helper for getting a `LinkInfo` out of a `LinkInfos`.
     """
@@ -772,8 +772,11 @@ def get_link_info(infos: LinkInfos, prefer_stripped: bool = False, prefer_optimi
     # When requested, prefer using pre-stripped link info.
     if prefer_stripped and infos.stripped != None:
         return infos.stripped
-    if prefer_optimized and infos.optimized:
-        return infos.optimized
+
+    if prefer_flavor:
+        link_info_for_flavor = get_link_info_for_kind(infos, prefer_flavor)
+        if link_info_for_flavor:
+            return link_info_for_flavor
 
     return infos.default
 
@@ -966,8 +969,9 @@ def get_link_args_for_strategy(
                 transformation_spec_context,
                 link_infos,
                 link_infos.label,
-                prefer_stripped,
             )
+            if not link_info:
+                link_info = _get_non_transformed_info(link_infos, prefer_stripped)
             flattened_results.append(link_info)
         return LinkArgs(
             infos = flattened_results,
@@ -999,9 +1003,7 @@ def get_link_info_for_kind(link_infos: LinkInfos, kind: TransformationKind) -> [
         return link_infos.light_opt_exp
     return None
 
-def get_link_info_for_transformation(
-    transformation_spec_context: TransformationSpecContext, link_infos: LinkInfos, label: Label | None, prefer_stripped: bool
-) -> LinkInfo:
+def get_link_info_for_transformation(transformation_spec_context: TransformationSpecContext, link_infos: LinkInfos, label: Label | None) -> LinkInfo | None:
     info = None
 
     if label:
@@ -1009,7 +1011,7 @@ def get_link_info_for_transformation(
         if transformation_kind:
             info = get_link_info_for_kind(link_infos, transformation_kind)
 
-    return info or _get_non_transformed_info(link_infos, prefer_stripped)
+    return info
 
 def get_lib_output_style(requested_link_strategy: LinkStrategy, preferred_linkage: Linkage, pic_behavior: PicBehavior) -> LibOutputStyle:
     """

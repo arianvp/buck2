@@ -14,6 +14,7 @@ package com.facebook
 
 import org.jetbrains.kotlin.backend.common.actualizer.IrActualizedResult
 import org.jetbrains.kotlin.backend.common.extensions.IrGenerationExtension
+import org.jetbrains.kotlin.backend.jvm.JvmBackendExtension
 import org.jetbrains.kotlin.backend.jvm.JvmIrCodegenFactory
 import org.jetbrains.kotlin.cli.common.messages.MessageCollector
 import org.jetbrains.kotlin.cli.extensionsStorage
@@ -29,6 +30,7 @@ import org.jetbrains.kotlin.compiler.plugin.CompilerPluginRegistrar
 import org.jetbrains.kotlin.compiler.plugin.ExperimentalCompilerApi
 import org.jetbrains.kotlin.config.CompilerConfiguration
 import org.jetbrains.kotlin.config.JVMConfigurationKeys
+import org.jetbrains.kotlin.config.messageCollector
 import org.jetbrains.kotlin.diagnostics.impl.BaseDiagnosticsCollector
 import org.jetbrains.kotlin.fir.backend.Fir2IrComponents
 import org.jetbrains.kotlin.fir.backend.Fir2IrPluginContext
@@ -106,8 +108,13 @@ fun createProjectEnvironmentCompat(
 fun generateCodeFromIrCompat(
     irInput: ModuleCompilerIrBackendInputCompat,
     environment: ModuleCompilerEnvironmentCompat,
+    backendExtension: JvmBackendExtension = FirJvmBackendExtension(
+        irInput.components,
+        irInput.irActualizedResult?.actualizedExpectDeclarations?.extractFirDeclarations(),
+    ),
 ): GenerationState {
-  replaceErrorTypesForMetadata(irInput.irModuleFragment)
+  val draft = irInput.configuration.get(K2JvmAbiConfigurationKeys.DRAFT, false)
+  replaceErrorTypesForMetadata(irInput.irModuleFragment, draft)
   val generationState = GenerationState(
       environment.projectEnvironment.project,
       irInput.irModuleFragment.descriptor,
@@ -125,14 +132,23 @@ fun generateCodeFromIrCompat(
           irInput.symbolTable,
           irInput.components.irProviders,
           debuggerExtensions = null,
-          FirJvmBackendExtension(
-              irInput.components,
-              irInput.irActualizedResult?.actualizedExpectDeclarations?.extractFirDeclarations(),
-          ),
+          if (draft) {
+            @Suppress("OPT_IN_USAGE_ERROR")
+            DraftErrorTypeBackendExtension(backendExtension, irInput.configuration.messageCollector)
+          } else {
+            backendExtension
+          },
           irInput.pluginContext,
       )
   val codegenFactory = JvmIrCodegenFactory(irInput.configuration)
-  codegenFactory.invokeCodegen(codegenFactory.invokeLowerings(generationState, backendInput))
+  val codegenInput = codegenFactory.invokeLowerings(generationState, backendInput)
+  if (draft) {
+    replaceErrorClassTypesForCodegen(
+        irInput.irModuleFragment,
+        irInput.pluginContext.irBuiltIns.anyType,
+    )
+  }
+  codegenFactory.invokeCodegen(codegenInput)
   if (irInput.configuration[JVMConfigurationKeys.OUTPUT_DIRECTORY] != null) {
     JvmWriteOutputsPhase.writeOutputsIfNeeded(
         environment.projectEnvironment.project,

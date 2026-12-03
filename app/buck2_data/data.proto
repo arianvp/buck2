@@ -224,10 +224,13 @@ message PageOutSummary {
   bool cancelled = 5;
   optional ErrorReport error = 6;
   /// Process resident set size (bytes) before / after the page-out. Absent if
-  /// the platform doesn't report RSS.
+  /// the platform doesn't report RSS. On a row for a command that started no
+  /// page-out, "before" is the size at the end of the command and "after" is
+  /// absent.
   optional uint64 resident_bytes_before = 7;
   optional uint64 resident_bytes_after = 8;
-  /// jemalloc bytes allocated before / after the page-out. Absent when not
+  /// jemalloc bytes allocated before / after the page-out, with the same
+  /// meaning on a row for a command that started no page-out. Absent when not
   /// built with jemalloc.
   optional uint64 allocated_bytes_before = 9;
   optional uint64 allocated_bytes_after = 10;
@@ -309,6 +312,14 @@ message PageOutSummary {
   optional uint64 command_page_in_fetch_us = 40;
   optional uint64 command_page_in_deser_us = 41;
   optional int64 command_page_in_restored_bytes = 42;
+  /// The part of `daemon_evicted_count` and `daemon_evicted_bytes` that is
+  /// first-time evictions: the values of keys that had no value evicted
+  /// before, and the memory dropping them freed. A value that is evicted, read
+  /// back and evicted again adds to the `daemon_evicted` totals each time and
+  /// to these once, so these do not grow past what the graph has held. The
+  /// bytes are an estimate; see `EvictionSnapshot::bytes_first_evicted`.
+  optional uint64 daemon_first_evicted_count = 44;
+  optional int64 daemon_first_evicted_bytes = 45;
 }
 
 // An event that represents a single point in time.
@@ -740,9 +751,11 @@ enum PageOutStarted {
   PAGE_OUT_STARTED_UNSPECIFIED = 0;
   // A background idle page-out was scheduled.
   PAGE_OUT_STARTED_STARTED = 1;
-  // Idle page-out is disabled: `hydration.page_out_on_idle` off, or
+  // Idle page-out is disabled: `hydration.page_out_on_idle` off;
   // `hydration.eviction_policy` is `on_memory_pressure` on a daemon with no
-  // memory tracker, so nothing a page-out wrote would ever be evicted.
+  // memory tracker, so nothing a page-out wrote would ever be evicted; or
+  // the daemon's Fog template indicates a remote root volume and
+  // `hydration.page_on_remote_volume` is off.
   PAGE_OUT_STARTED_DISABLED = 2;
   // Nothing to page out (no pagable candidates).
   PAGE_OUT_STARTED_NOTHING_TO_PAGE_OUT = 3;
@@ -1359,6 +1372,53 @@ message TargetRuleTypeName {
 message DaemonEventLog {
   // The log's file on the daemon's host.
   string path = 1;
+}
+
+// What an invocation record takes from the events that a command emits for
+// every action, analysis and load, counted up to some point of the command.
+message InvocationStats {
+  // How many events the command emitted.
+  uint64 event_count = 1;
+  // When the first of each started.
+  google.protobuf.Timestamp first_action_execution = 2;
+  // Of the action that ended last so far.
+  google.protobuf.Timestamp last_action_execution_end = 3;
+  // The first local or remote execution of a command.
+  google.protobuf.Timestamp first_command_execution_start = 4;
+  google.protobuf.Timestamp first_analysis = 5;
+  google.protobuf.Timestamp first_build_file_load = 6;
+  google.protobuf.Timestamp first_test_discovery = 7;
+  google.protobuf.Timestamp first_test_run = 8;
+  // The most that were in progress at once.
+  uint64 max_in_progress_actions = 9;
+  uint64 max_in_progress_local_actions = 10;
+  uint64 max_in_progress_remote_actions = 11;
+  uint64 max_in_progress_remote_uploads = 12;
+  uint64 analysis_count = 13;
+  uint64 load_count = 14;
+  uint64 exec_time_ms = 15;
+  uint64 cache_upload_count = 16;
+  uint64 cache_upload_attempt_count = 17;
+  uint64 dep_file_upload_count = 18;
+  uint64 dep_file_upload_attempt_count = 19;
+  uint64 dep_file_db_probes = 20;
+  uint64 dep_file_db_probe_duration_us = 21;
+  uint64 dep_file_db_fetches = 22;
+  uint64 dep_file_db_fetch_duration_us = 23;
+  uint64 dep_file_db_hits = 24;
+  uint64 dep_file_db_writes_queued = 25;
+  uint64 re_action_cache_query_error_count = 26;
+  repeated string re_exceeded_quotas = 27;
+  uint64 materialization_output_size = 28;
+  uint64 materialization_files = 29;
+  bool eligible_for_full_hybrid = 30;
+  // Unset if the command did not wait for a command that ran at the same time.
+  google.protobuf.Duration concurrent_command_blocking_duration = 31;
+  // Of the critical path of the build, from its `BuildGraphExecutionInfo`:
+  // how long it is, how much of that is paging in, and what computed it.
+  google.protobuf.Duration critical_path_duration = 32;
+  google.protobuf.Duration critical_path_page_in = 33;
+  optional string critical_path_backend = 34;
 }
 
 // A snapshot of current system state, with useful info.
@@ -3510,6 +3570,9 @@ message Invocation {
   string working_dir = 2;
   optional string trace_id = 3;
   google.protobuf.Timestamp start_time = 4;
+  // The command's client metadata, in the order the client sent it. Only the
+  // logs that event forwarding writes fill it.
+  repeated ClientMetadata client_metadata = 12;
 }
 
 message RecordEvent {
@@ -3565,6 +3628,16 @@ message ActionConcurrencyPercentile {
   uint32 percentile = 1;
   // The number of actions executing concurrently at that percentile.
   uint64 concurrency = 2;
+}
+
+// How many of a command's actions executed at the same time, over the time
+// that at least one did.
+message ActionConcurrency {
+  repeated ActionConcurrencyPercentile percentiles = 1;
+  // The mean, weighted by time.
+  double avg_concurrency = 2;
+  // How long at least one action was executing.
+  uint64 active_duration_ms = 3;
 }
 
 // See `Caller` in buck2_client_ctx/src/agent_detection.rs.
@@ -3698,6 +3771,9 @@ message InvocationRecord {
   optional uint64 container_memory_limit_bytes = 776;
   // See `SystemInfo.fog_template`.
   optional string fog_template = 780;
+  // VM root disk backing inferred from the Fog template name, not a probe of
+  // the filesystem containing buck-out. Absent when the template is unknown.
+  optional FogVolumeType fog_volume_type = 782;
   // Information of file changes provided by file watcher
   FileWatcherStats file_watcher_stats = 47;
   // How long did we spend querying the file watcher
@@ -4547,6 +4623,12 @@ message InstallFinished {
   // Which installer implementation ran this install, as it named itself at the
   // handshake. Absent when the install never reached an installer.
   optional string installer_name = 4;
+}
+
+enum FogVolumeType {
+  FOG_VOLUME_TYPE_UNKNOWN = 0;
+  FOG_VOLUME_TYPE_LOCAL = 1;
+  FOG_VOLUME_TYPE_REMOTE = 2;
 }
 
 message SystemInfo {

@@ -36,7 +36,7 @@ use crate::collections::Hashed;
 use crate::collections::StarlarkHashValue;
 use crate::collections::StarlarkHasher;
 use crate::docs::DocItem;
-use crate::environment::MemberTable;
+use crate::environment::Members;
 use crate::eval::Arguments;
 use crate::eval::Evaluator;
 use crate::pagable::DeserTypeId;
@@ -44,6 +44,8 @@ use crate::pagable::starlark_deserialize::StarlarkDeserializeContext;
 use crate::pagable::starlark_serialize::StarlarkSerializeContext;
 use crate::private::Private;
 use crate::typing::Ty;
+#[cfg(feature = "pagable")]
+use crate::typing::starlark_value::TyStarlarkValue;
 use crate::values::FreezeResult;
 use crate::values::Freezer;
 use crate::values::Heap;
@@ -60,6 +62,7 @@ use crate::values::layout::value_alloc_size::ValueAllocSize;
 use crate::values::starlark_type_id::StarlarkTypeId;
 use crate::values::traits::StarlarkValueVTable;
 use crate::values::traits::StarlarkValueVTableGet;
+use crate::values::types::type_instance_id::TypeInstanceId;
 use crate::values::typing::type_compiled::compiled::TypeCompiledDyn;
 
 /// Untyped raw pointer to `StarlarkValue` without vtable.
@@ -164,6 +167,20 @@ pub struct AValueVTable {
     allocative: unsafe fn(StarlarkValueRawPtr) -> *const dyn Allocative,
     total_memory_for_profile: unsafe fn(StarlarkValueRawPtr) -> usize,
     visit_extra_allocative: for<'a, 'b> unsafe fn(StarlarkValueRawPtr, &'a mut Visitor<'b>),
+
+    /// Never called: for a kind that a frozen heap holds, a function whose compilation emits
+    /// the program constructor that registers this vtable for page-in, see
+    /// `VtableRegistration`. Being named here is what keeps it in a binary that has the
+    /// vtable.
+    #[cfg(feature = "pagable")]
+    #[allow(dead_code)]
+    registration: Option<extern "C" fn()>,
+    /// The type of the value to the typechecker; `None` in the sentinel. A bound method is
+    /// paged as the type of the value it is bound to and the name of the method. Being named
+    /// here is also what keeps the type's typing vtable, which registers itself for paging,
+    /// in a binary that has a value of the type.
+    #[cfg(feature = "pagable")]
+    typing: Option<TyStarlarkValue>,
 }
 
 struct GetTypeId<'v, T: StarlarkValue<'v>>(PhantomData<&'v T>);
@@ -186,6 +203,14 @@ struct GetDeserTypeId<'v, T: StarlarkValue<'v>>(PhantomData<&'v T>);
 
 impl<'v, T: StarlarkValue<'v>> GetDeserTypeId<'v, T> {
     const DESER_TYPE_ID: DeserTypeId = DeserTypeId::of::<T>();
+}
+
+#[cfg(feature = "pagable")]
+struct GetTyping<'v, T: StarlarkValue<'v>>(PhantomData<&'v T>);
+
+#[cfg(feature = "pagable")]
+impl<'v, T: StarlarkValue<'v>> GetTyping<'v, T> {
+    const TYPING: Option<TyStarlarkValue> = Some(TyStarlarkValue::new::<T>());
 }
 
 /// Marker type for uninitialized deserialized values.
@@ -239,15 +264,15 @@ impl AValueVTable {
             total_memory_for_profile: |_| panic!("{}", PANIC_MSG),
             visit_extra_allocative: |_, _| panic!("{}", PANIC_MSG),
             starlark_value: StarlarkValueVTable::UNINITIALIZED_SENTINEL,
+            #[cfg(feature = "pagable")]
+            registration: None,
+            #[cfg(feature = "pagable")]
+            typing: None,
         };
         &SENTINEL
     }
 
-    /// Public for use by `register_avalue_simple_frozen!` macro in doctests.
-    /// Hidden from docs and uses private `AValue` bound to prevent direct external use.
-    #[doc(hidden)]
-    #[allow(private_bounds)]
-    pub const fn new<'v, T: AValue<'v>>() -> &'static AValueVTable {
+    pub(crate) const fn new<'v, T: AValue<'v>>() -> &'static AValueVTable {
         &AValueVTable {
             drop_in_place: |p| unsafe {
                 ptr::drop_in_place(p.value_ptr::<T::StarlarkValue>());
@@ -318,7 +343,18 @@ impl AValueVTable {
                 T::visit_extra_allocative(p, visitor)
             },
             starlark_value: StarlarkValueVTableGet::<'v, T::StarlarkValue>::VTABLE,
+            #[cfg(feature = "pagable")]
+            registration: crate::pagable::VtableRegistration::<'v, T>::ANCHOR,
+            #[cfg(feature = "pagable")]
+            typing: GetTyping::<T::StarlarkValue>::TYPING,
         }
+    }
+
+    /// The type of the value to the typechecker.
+    #[cfg(feature = "pagable")]
+    pub(crate) fn typing(&'static self) -> TyStarlarkValue {
+        self.typing
+            .expect("a frozen value that has not been deserialized yet has no type")
     }
 
     #[inline]
@@ -326,13 +362,9 @@ impl AValueVTable {
         (self.starlark_value.ty.get_type_value_static)()
     }
 
-    pub(crate) fn type_starlark_repr(&'static self) -> Ty {
-        (self.starlark_value.ty.get_type_starlark_repr)()
-    }
-
     /// The type's table of members, for a type that has methods or attributes.
     #[inline(always)]
-    pub(crate) fn members(&'static self) -> Option<&'static MemberTable> {
+    pub(crate) fn members(&'static self) -> Option<&'static Members> {
         match self.starlark_value.ty.members {
             Some(members) => Some(members.table()),
             None => None,
@@ -487,12 +519,16 @@ impl<'v> AValueDynFull<'v> {
         (self.avalue.vtable.starlark_value.documentation)(self.value)
     }
 
-    pub(crate) fn typechecker_ty(self) -> Option<Ty> {
-        (self.avalue.vtable.starlark_value.typechecker_ty)(self.value)
+    pub(crate) fn value_ty(self) -> Ty {
+        (self.avalue.vtable.starlark_value.value_ty)(self.value)
     }
 
     pub(crate) fn eval_type(self) -> Option<Ty> {
         (self.avalue.vtable.starlark_value.eval_type)(self.value)
+    }
+
+    pub(crate) fn type_instance_id(self) -> Option<TypeInstanceId> {
+        (self.avalue.vtable.starlark_value.type_instance_id)(self.value)
     }
 
     #[inline]

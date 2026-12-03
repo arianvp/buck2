@@ -32,8 +32,6 @@ use starlark_map::small_map::SmallMap;
 use crate as starlark;
 use crate::any::ProvidesStaticType;
 use crate::docs::DocItem;
-use crate::docs::DocMember;
-use crate::docs::DocProperty;
 use crate::docs::DocString;
 use crate::docs::DocStringKind;
 use crate::docs::DocType;
@@ -67,7 +65,7 @@ use crate::values::typing::ty::AbstractType;
 pub unsafe trait AsTypeStaticRegistered {}
 
 /// When pagable is disabled, this blanket impl ensures that
-/// `StarlarkValueAsType::new()` and `new_no_docs()` work without requiring
+/// `StarlarkValueAsType::new()` works without requiring
 /// explicit `AsTypeStaticRegistered` impls from downstream consumers.
 #[cfg(not(feature = "pagable"))]
 unsafe impl<T> AsTypeStaticRegistered for T {}
@@ -112,8 +110,8 @@ unsafe impl StaticValueRegistered for StarlarkValueAsTypeStarlarkValue {}
 
 #[starlark_value(type = "type")]
 impl<'v> StarlarkValue<'v> for StarlarkValueAsTypeStarlarkValue {
-    fn get_type_starlark_repr() -> Ty {
-        <AbstractType as StarlarkType>::get_type_starlark_repr()
+    fn starlark_type_repr() -> Ty {
+        AbstractType::starlark_type_repr()
     }
 
     fn eval_type(this: &Self) -> Option<Ty> {
@@ -139,7 +137,14 @@ impl Display for StarlarkValueAsTypeStarlarkValue {
     }
 }
 
-/// Utility to declare a value usable in type expression.
+/// The type object of a named type: a value that is the type and nothing else, which a
+/// Starlark program writes in a type expression.
+///
+/// `T` says which type. It is a nominal type or one of its representations, a declared
+/// [predicate type](crate::starlark_predicate_type) or a declared
+/// [recursive type](crate::starlark_recursive_type): the types that have a name of their own
+/// and a page in the documentation. A type expression that is none of those, such as a
+/// union, has no type object; a Starlark program writes the expression.
 ///
 /// # Example
 ///
@@ -213,7 +218,7 @@ impl<T> StarlarkValueAsType<T> {
         StarlarkValueAsType(
             &const {
                 AllocStaticSimple::alloc(StarlarkValueAsTypeStarlarkValue(
-                    T::get_type_starlark_repr,
+                    <T::Type as StarlarkTypeExpr>::starlark_type_repr,
                     || DocItem::Type(DocType::from_starlark_value::<T>()),
                 ))
             },
@@ -233,29 +238,8 @@ impl<T> StarlarkValueAsType<T> {
         StarlarkValueAsType(
             &const {
                 AllocStaticSimple::alloc(StarlarkValueAsTypeStarlarkValue(
-                    T::get_type_starlark_repr,
-                    || DocItem::Type(DocType::from_starlark_type::<T>()),
-                ))
-            },
-            PhantomData,
-        )
-    }
-
-    /// The type object of the type expression `T`, undocumented.
-    pub const fn new_no_docs() -> Self
-    where
-        T: StarlarkTypeExpr<'static> + AsTypeStaticRegistered,
-    {
-        StarlarkValueAsType(
-            &const {
-                AllocStaticSimple::alloc(StarlarkValueAsTypeStarlarkValue(
                     T::starlark_type_repr,
-                    || {
-                        DocItem::Member(DocMember::Property(DocProperty {
-                            docs: None,
-                            typ: AbstractType::starlark_type_repr(),
-                        }))
-                    },
+                    || DocItem::Type(DocType::from_starlark_type::<T>()),
                 ))
             },
             PhantomData,
@@ -354,7 +338,6 @@ impl<'fv, T> AllocFrozenValue<'fv> for StarlarkValueAsType<T> {
 ///
 /// ```ignore
 /// declare_starlark_value_as_type!(pub MY_TEMPERATURE, StarlarkTemperature);
-/// declare_starlark_value_as_type!(pub MY_PROVIDER, AbstractProvider, no_docs);
 /// ```
 ///
 /// The global that names a type does not need this: see
@@ -364,14 +347,8 @@ macro_rules! declare_starlark_value_as_type {
     ($vis:vis $name:ident, $T:ty) => {
         $crate::declare_starlark_value_as_type!($vis $name, $T, new);
     };
-    ($vis:vis $name:ident, $T:ty, no_docs) => {
-        $crate::declare_starlark_value_as_type!($vis $name, $T, new_no_docs);
-    };
     ($vis:vis $name:ident, $T:ty, skip_type_registration) => {
         $crate::declare_starlark_value_as_type!(@skip_type_registration $vis $name, $T, new);
-    };
-    ($vis:vis $name:ident, $T:ty, skip_type_registration_no_docs) => {
-        $crate::declare_starlark_value_as_type!(@skip_type_registration $vis $name, $T, new_no_docs);
     };
     ($vis:vis $name:ident, $T:ty, $constructor:ident) => {
         // Register the AsTypeStaticRegistered marker trait for T
@@ -516,7 +493,7 @@ assert_true(not isinstance(1, point))
     #[display("held({})", _0)]
     struct StarlarkHeld<'v>(Value<'v>);
 
-    #[starlark_value(type = "held", frozen_vtable, alloc = complex)]
+    #[starlark_value(type = "held", alloc = complex_and_frozen)]
     impl<'v> StarlarkValue<'v> for StarlarkHeld<'v> {
         /// Holds a value.
         #[starlark(constructor)]

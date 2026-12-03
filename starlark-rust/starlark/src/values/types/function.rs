@@ -17,12 +17,13 @@
 
 //! Function types, including native functions and `object.member` functions.
 
-use std::sync::OnceLock;
-
 use allocative::Allocative;
 use derivative::Derivative;
 use derive_more::Display;
 use dupe::Dupe;
+use pagable::PagableDeserialize;
+use pagable::PagableSerialize;
+use pagable::StaticStr;
 use starlark_derive::NoSerialize;
 use starlark_derive::starlark_value;
 
@@ -30,21 +31,23 @@ use crate as starlark;
 use crate::__derive_refs::components::NativeCallableComponents;
 use crate::any::ProvidesStaticType;
 use crate::docs::DocItem;
-use crate::docs::DocMember;
-use crate::docs::DocProperty;
-use crate::docs::DocString;
-use crate::docs::DocStringKind;
+use crate::docs::DocType;
+use crate::environment::NativeMethod;
 use crate::eval::Arguments;
 use crate::eval::Evaluator;
 use crate::eval::ParametersSpec;
+use crate::pagable::StarlarkDeserialize;
+use crate::pagable::StarlarkDeserializeContext;
+use crate::pagable::StarlarkSerialize;
+use crate::pagable::StarlarkSerializeContext;
 use crate::private::Private;
 use crate::starlark_complex_value;
 use crate::typing::Ty;
 use crate::typing::TyBasic;
 use crate::typing::arc_ty::ArcTy;
+use crate::typing::starlark_value::TyStarlarkValue;
 use crate::typing::tuple::TyTuple;
 use crate::values::Freeze;
-use crate::values::FrozenValueTyped;
 use crate::values::Heap;
 use crate::values::HeapEdge;
 use crate::values::StarlarkValue;
@@ -84,6 +87,14 @@ pub(crate) struct NativeFunc<'v>(
 );
 
 impl<'v> NativeFunc<'v> {
+    /// The function `function` with the signature that `signature` builds.
+    pub(crate) fn new(
+        function: NativeFuncFn,
+        signature: fn() -> ParametersSpec<Value<'static>>,
+    ) -> NativeFunc<'v> {
+        NativeFunc(function, HeapEdge::immortal().rebrand(signature()))
+    }
+
     #[inline]
     pub(crate) fn invoke(
         &self,
@@ -94,10 +105,75 @@ impl<'v> NativeFunc<'v> {
     }
 }
 
+/// The constructor of a type as plain data: what `#[starlark(constructor)]` in a
+/// [`#[starlark_value]`](crate::values::starlark_value) block makes, and what the type's
+/// [`CONSTRUCTOR`](crate::values::StarlarkType::CONSTRUCTOR) holds.
+///
+/// It is a function that says the constructor's name, signature, types and body. Nothing is
+/// allocated for it and no static stands behind it; whatever is called as the constructor is
+/// made from it, in the heap that needs it.
+#[doc(hidden)]
+#[derive(Clone, Copy)]
+pub struct NativeConstructor(fn(&mut NativeConstructorSink));
+
+impl NativeConstructor {
+    pub const fn new(declare: fn(&mut NativeConstructorSink)) -> NativeConstructor {
+        NativeConstructor(declare)
+    }
+
+    /// What the constructor is made of.
+    pub(crate) fn parts(self) -> NativeConstructorParts {
+        let mut sink = NativeConstructorSink(None);
+        (self.0)(&mut sink);
+        sink.0.expect("a constructor declares its function")
+    }
+}
+
+/// What a [`NativeConstructor`] says of itself.
+pub(crate) struct NativeConstructorParts {
+    pub(crate) name: &'static str,
+    pub(crate) components: NativeCallableComponents,
+    pub(crate) signature: fn() -> ParametersSpec<Value<'static>>,
+    /// The type of the function, where it is not what `components` say.
+    pub(crate) ty: Option<Ty>,
+    pub(crate) special_builtin_function: Option<SpecialBuiltinFunction>,
+    pub(crate) function: NativeFuncFn,
+}
+
+/// What the function of a [`NativeConstructor`] declares itself to. It takes what
+/// [`GlobalsBuilder::set_function`](crate::environment::GlobalsBuilder::set_function) takes,
+/// since the code is generated as for a global function.
+#[doc(hidden)]
+pub struct NativeConstructorSink(Option<NativeConstructorParts>);
+
+impl NativeConstructorSink {
+    /// The type the function names is the type whose constructor it is, so `_as_type` says
+    /// nothing new.
+    pub fn set_function(
+        &mut self,
+        name: &'static str,
+        components: NativeCallableComponents,
+        signature: fn() -> ParametersSpec<Value<'static>>,
+        _as_type: Option<(Ty, DocType)>,
+        ty: Option<Ty>,
+        special_builtin_function: Option<SpecialBuiltinFunction>,
+        function: NativeFuncFn,
+    ) {
+        assert!(self.0.is_none(), "a constructor declares one function");
+        self.0 = Some(NativeConstructorParts {
+            name,
+            components,
+            signature,
+            ty,
+            special_builtin_function,
+            function,
+        });
+    }
+}
+
 /// Starlark representation of native (Rust) functions.
 ///
-/// Almost always created with [`#[starlark_module]`](macro@crate::starlark_module). The
-/// signature's default values are at the brand of the heap the function is allocated in.
+/// Almost always created with [`#[starlark_module]`](macro@crate::starlark_module).
 #[derive(
     Derivative,
     ProvidesStaticType,
@@ -112,6 +188,14 @@ pub(crate) struct NativeFunction<'v> {
     #[derivative(Debug = "ignore")]
     pub(crate) function: NativeFunc<'v>,
     pub(crate) name: String,
+    /// Where the function is declared: the id of the
+    /// [`GlobalsStatic`](crate::environment::GlobalsStatic) of its `#[starlark_module]`,
+    /// which no other static has. With `name` it says which function this is, wherever the
+    /// value is allocated.
+    ///
+    /// `None` for a function that is set on a builder that builds no static.
+    #[starlark_pagable(pagable)]
+    pub(crate) declared_in: Option<StaticStr>,
     /// `.type` attribute and a type when this function is used in type expression.
     #[starlark_pagable(pagable)]
     pub(crate) as_type: Option<Ty>,
@@ -126,8 +210,15 @@ pub(crate) struct NativeFunction<'v> {
     pub(crate) special_builtin_function: Option<SpecialBuiltinFunction>,
 }
 
-/// Define the function type
-#[starlark_value(type = FUNCTION_TYPE, frozen_vtable)]
+impl<'v> NativeFunction<'v> {
+    /// Whether this is the function called `name` that is declared in `declared_in`.
+    pub(crate) fn is(&self, declared_in: StaticStr, name: &str) -> bool {
+        self.name == name && self.declared_in == Some(declared_in)
+    }
+}
+
+// Define the function type
+#[starlark_value(type = FUNCTION_TYPE, alloc = frozen)]
 impl<'v> StarlarkValue<'v> for NativeFunction<'v> {
     fn invoke(
         this: &Self,
@@ -167,25 +258,25 @@ impl<'v> StarlarkValue<'v> for NativeFunction<'v> {
         this.docs.clone()
     }
 
-    fn typechecker_ty(this: &Self) -> Option<Ty> {
-        Some(this.ty.dupe())
+    fn value_ty(this: &Self) -> Ty {
+        this.ty.dupe()
     }
 
     fn at(this: &Self, index: Value<'v>, heap: Heap<'v>) -> crate::Result<Value<'v>> {
         match &this.special_builtin_function {
             Some(SpecialBuiltinFunction::List) => {
-                let index = TypeCompiled::new(index, heap)?;
-                Ok(TypeCompiled::type_list_of(index, heap).to_inner())
+                let item = Ty::denoted_by(index)?;
+                Ok(TypeCompiled::from_ty(&Ty::list(item), heap).to_inner())
             }
             Some(SpecialBuiltinFunction::Set) => {
-                let index = TypeCompiled::new(index, heap)?;
-                Ok(TypeCompiled::type_set_of(index, heap).to_inner())
+                let item = Ty::denoted_by(index)?;
+                Ok(TypeCompiled::from_ty(&Ty::set(item), heap).to_inner())
             }
             Some(SpecialBuiltinFunction::Tuple) => {
                 // The 1-tuple type, whatever the element type is: a tuple of types is itself a
                 // type (the tuple of those types), so it is not read as a list of elements here.
-                let elem = TypeCompiled::new(index, heap)?;
-                Ok(TypeCompiled::from_ty(&Ty::tuple(vec![elem.as_ty().clone()]), heap).to_inner())
+                let elem = Ty::denoted_by(index)?;
+                Ok(TypeCompiled::from_ty(&Ty::tuple(vec![elem]), heap).to_inner())
             }
             _ => ValueError::unsupported(this, "[]"),
         }
@@ -200,27 +291,21 @@ impl<'v> StarlarkValue<'v> for NativeFunction<'v> {
     ) -> crate::Result<Value<'v>> {
         match &this.special_builtin_function {
             Some(SpecialBuiltinFunction::Dict) => {
-                let index0 = TypeCompiled::new(index0, heap)?;
-                let index1 = TypeCompiled::new(index1, heap)?;
-                Ok(TypeCompiled::type_dict_of(index0, index1, heap).to_inner())
+                let key = Ty::denoted_by(index0)?;
+                let value = Ty::denoted_by(index1)?;
+                Ok(TypeCompiled::from_ty(&Ty::dict(key, value), heap).to_inner())
             }
             Some(SpecialBuiltinFunction::Tuple) => {
-                let item = TypeCompiled::new(index0, heap)?;
+                let item = Ty::denoted_by(index0)?;
                 if index1.downcast_ref::<Ellipsis>().is_some() {
                     Ok(TypeCompiled::from_ty(
-                        &Ty::basic(TyBasic::Tuple(TyTuple::Of(ArcTy::new(
-                            item.as_ty().clone(),
-                        )))),
+                        &Ty::basic(TyBasic::Tuple(TyTuple::Of(ArcTy::new(item)))),
                         heap,
                     )
                     .to_inner())
                 } else {
-                    let second = TypeCompiled::new(index1, heap)?;
-                    Ok(TypeCompiled::from_ty(
-                        &Ty::tuple(vec![item.as_ty().clone(), second.as_ty().clone()]),
-                        heap,
-                    )
-                    .to_inner())
+                    let second = Ty::denoted_by(index1)?;
+                    Ok(TypeCompiled::from_ty(&Ty::tuple(vec![item, second]), heap).to_inner())
                 }
             }
             _ => ValueError::unsupported(this, "[,]"),
@@ -236,159 +321,6 @@ pub type NativeMethFn = for<'v> fn(
     args: &Arguments<'v, '_>,
 ) -> crate::Result<Value<'v>>;
 
-/// A method of a type, before it is bound to an instance.
-///
-/// It holds nothing that needs a heap or is built eagerly, so that it can be a `static`: the
-/// function, the name, and a function that says what its parameters and result are, from which
-/// its type and its documentation are computed when the typechecker or the docs ask.
-#[derive(
-    Derivative,
-    Display,
-    NoSerialize,
-    ProvidesStaticType,
-    Allocative,
-    crate::StarlarkPagable
-)]
-#[derivative(Debug)]
-#[display("{}", name)]
-pub(crate) struct NativeMethod {
-    #[derivative(Debug = "ignore")]
-    #[allocative(skip)] // Not general enough
-    #[starlark_pagable(skip = "{ |_a, _b, _c| { unimplemented!() } }")]
-    pub(crate) function: NativeMethFn,
-    #[starlark_pagable(skip = "\"\"")]
-    pub(crate) name: &'static str,
-    /// Safe to evaluate speculatively.
-    pub(crate) speculative_exec_safe: bool,
-    #[derivative(Debug = "ignore")]
-    #[allocative(skip)]
-    #[starlark_pagable(skip = "{ || { unimplemented!() } }")]
-    components: fn() -> NativeCallableComponents,
-    #[derivative(Debug = "ignore")]
-    #[allocative(skip)]
-    #[starlark_pagable(skip = "OnceLock::new()")]
-    ty: OnceLock<Ty>,
-}
-
-impl NativeMethod {
-    pub(crate) const fn new(
-        name: &'static str,
-        speculative_exec_safe: bool,
-        components: fn() -> NativeCallableComponents,
-        function: NativeMethFn,
-    ) -> NativeMethod {
-        NativeMethod {
-            function,
-            name,
-            speculative_exec_safe,
-            components,
-            ty: OnceLock::new(),
-        }
-    }
-
-    /// What the method's parameters and result are.
-    pub(crate) fn components(&self) -> NativeCallableComponents {
-        (self.components)()
-    }
-
-    /// The type of the method as a callable.
-    pub(crate) fn ty(&self) -> &Ty {
-        self.ty.get_or_init(|| self.components().make_type(None))
-    }
-}
-
-#[starlark_value(type = "native_method")]
-impl<'v> StarlarkValue<'v> for NativeMethod {
-    fn documentation(this: &Self) -> DocItem {
-        this.components().into_docs(None)
-    }
-
-    fn typechecker_ty(this: &Self) -> Option<Ty> {
-        Some(this.ty().clone())
-    }
-}
-
-/// Used by the `#[starlark(attribute)]` tag of [`#[starlark_module]`](macro@starlark_module)
-/// to define a function that pretends to be an attribute.
-///
-/// Like [`NativeMethod`] it can be a `static`.
-#[derive(
-    Derivative,
-    Display,
-    NoSerialize,
-    ProvidesStaticType,
-    Allocative,
-    crate::StarlarkPagable
-)]
-#[display("Attribute")]
-#[derivative(Debug)]
-pub(crate) struct NativeAttribute {
-    /// Safe to evaluate speculatively.
-    pub(crate) speculative_exec_safe: bool,
-    #[starlark_pagable(skip = "None")]
-    pub(crate) docstring: Option<&'static str>,
-    #[derivative(Debug = "ignore")]
-    #[allocative(skip)]
-    #[starlark_pagable(skip = "{ || { unimplemented!() } }")]
-    typ: fn() -> Ty,
-    /// Essentially a `&dyn Fn(Value, Heap) -> Result<Value>`, but expanded out by hand, and
-    /// with the `Self` hardcoded to always be `Option<Value>`
-    ///
-    /// We don't use a enum over whether the callable below requires a `data` argument as that
-    /// would introduce an additional branch when calling the attribute
-    #[starlark_pagable(skip = "None")]
-    pub(crate) data: Option<Value<'static>>,
-    #[allocative(skip)] // "Not general enough"
-    #[starlark_pagable(skip = "{ |_a, _b, _c| { unimplemented!() } }")]
-    pub(crate) callable:
-        for<'v2> fn(Option<Value<'v2>>, Value<'v2>, Heap<'v2>) -> crate::Result<Value<'v2>>,
-}
-
-impl NativeAttribute {
-    pub(crate) const fn new(
-        speculative_exec_safe: bool,
-        docstring: Option<&'static str>,
-        typ: fn() -> Ty,
-        data: Option<Value<'static>>,
-        callable: for<'v2> fn(
-            Option<Value<'v2>>,
-            Value<'v2>,
-            Heap<'v2>,
-        ) -> crate::Result<Value<'v2>>,
-    ) -> NativeAttribute {
-        NativeAttribute {
-            speculative_exec_safe,
-            docstring,
-            typ,
-            data,
-            callable,
-        }
-    }
-
-    #[inline]
-    pub(crate) fn invoke<'v>(&self, this: Value<'v>, heap: Heap<'v>) -> crate::Result<Value<'v>> {
-        (self.callable)(HeapEdge::immortal().rebrand(self.data), this, heap)
-    }
-
-    /// The type the attribute evaluates to.
-    pub(crate) fn ty(&self) -> Ty {
-        (self.typ)()
-    }
-}
-
-#[starlark_value(type = "attribute")]
-impl<'v> StarlarkValue<'v> for NativeAttribute {
-    fn documentation(this: &Self) -> DocItem {
-        let ds = this
-            .docstring
-            .and_then(|ds| DocString::from_docstring(DocStringKind::Rust, ds));
-        DocItem::Member(DocMember::Property(DocProperty {
-            docs: ds,
-            typ: this.ty(),
-        }))
-    }
-}
-
 /// A wrapper for a method with a self object already bound.
 #[derive(
     Clone,
@@ -398,23 +330,55 @@ impl<'v> StarlarkValue<'v> for NativeAttribute {
     Freeze,
     NoSerialize,
     ProvidesStaticType,
-    Allocative,
-    crate::StarlarkPagable
+    Allocative
 )]
 #[repr(C)]
-#[display("{}", method)]
+#[display("{}", method.name)]
 pub(crate) struct BoundMethod<'v> {
-    pub(crate) method: FrozenValueTyped<'v, NativeMethod>,
+    #[trace(static)]
+    #[freeze(identity)]
+    #[allocative(skip)]
+    pub(crate) method: &'static NativeMethod,
     pub(crate) this: Value<'v>,
 }
 
 starlark_complex_value!(pub(crate) BoundMethod);
 
 impl<'v> BoundMethod<'v> {
-    /// Create a new [`BoundMethod`]. Given the expression `object.function`,
-    /// the first argument would be `object`, and the second would be `getattr(object, "function")`.
-    pub(crate) fn new(this: Value<'v>, method: FrozenValueTyped<'v, NativeMethod>) -> Self {
+    /// Create a new [`BoundMethod`]. Given the expression `object.function`, the first argument
+    /// is `object` and the second is the method called `function` of the type of `object`.
+    pub(crate) fn new(this: Value<'v>, method: &'static NativeMethod) -> Self {
         BoundMethod { method, this }
+    }
+}
+
+// A bound method is paged as the type of the value it is bound to, the name of the method, and
+// the value. The method is read back from the table of the type: it is found by what it is
+// called and not by where it is.
+//
+// The type is written with the bound method and not asked of the value when the bound method is
+// read back, because the value may not be finished then: a list can hold a method bound to it.
+impl StarlarkSerialize for BoundMethod<'_> {
+    fn starlark_serialize(&self, ctx: &mut dyn StarlarkSerializeContext) -> crate::Result<()> {
+        TyStarlarkValue::of_value(self.this).pagable_serialize(ctx.pagable())?;
+        self.method.name.to_owned().starlark_serialize(ctx)?;
+        ctx.serialize_value(self.this)
+    }
+}
+
+impl<'v> StarlarkDeserialize<'v> for BoundMethod<'v> {
+    fn starlark_deserialize(
+        ctx: &mut dyn StarlarkDeserializeContext<'_, 'v>,
+    ) -> crate::Result<Self> {
+        let ty = TyStarlarkValue::pagable_deserialize(ctx.pagable())?;
+        let name = String::starlark_deserialize(ctx)?;
+        let method = ty.method(&name).ok_or_else(|| {
+            crate::Error::new_other(anyhow::anyhow!(
+                "A bound method `{name}` of `{ty}` was paged out, and `{ty}` has no method `{name}`"
+            ))
+        })?;
+        let this = ctx.deserialize_value()?;
+        Ok(BoundMethod { method, this })
     }
 }
 
@@ -429,6 +393,38 @@ impl<'v> StarlarkValue<'v> for BoundMethod<'v> {
     }
 
     fn documentation(this: &Self) -> DocItem {
-        this.method.to_value().documentation()
+        DocItem::Member(this.method.documentation())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::collections::HashSet;
+
+    use crate::pagable::static_value::StaticHeapEntry;
+    use crate::values::function::NativeFunction;
+
+    /// Where a function is declared and what it is called tell it from every other function
+    /// of the binary. The name of a `#[starlark_module]`'s static would not: modules of the
+    /// tests that are declared in function bodies of one Rust module share one.
+    #[test]
+    fn test_no_two_native_functions_are_declared_as_the_same() {
+        let mut declared = HashSet::new();
+        for entry in StaticHeapEntry::iter_sorted() {
+            for value in (entry.get_heap)().heap_arc().iter_values() {
+                let Some(function) = value.downcast_ref::<NativeFunction>() else {
+                    continue;
+                };
+                let declared_in = function
+                    .declared_in
+                    .expect("a function of a static says where it is declared");
+                assert!(
+                    declared.insert((declared_in, function.name.clone())),
+                    "two functions are `{}` of `{declared_in}`",
+                    function.name,
+                );
+            }
+        }
+        assert!(!declared.is_empty());
     }
 }

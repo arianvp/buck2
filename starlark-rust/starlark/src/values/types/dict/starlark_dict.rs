@@ -45,8 +45,8 @@ use crate::values::dict::value::VALUE_EMPTY_FROZEN_DICT;
 use crate::values::type_expr::Accepts;
 use crate::values::type_expr::StarlarkTypeExpr;
 use crate::values::type_expr::StarlarkTypeExprStable;
-use crate::values::type_expr::UnionPayload;
 use crate::values::type_expr::accepts;
+use crate::values::type_expr::wrong_entry;
 use crate::values::typing::StarlarkNever;
 
 /// A Starlark dict. `StarlarkDict<'v>` is the type `dict`, and `StarlarkDict<'v, K, V>` is
@@ -134,6 +134,27 @@ impl<'v, K: StarlarkTypeExpr<'v>, V: StarlarkTypeExpr<'v>> StarlarkTypeExpr<'v>
             .all(|(k, v)| K::matches(k) && V::matches(v))
             .then_some(StarlarkDict::of_repr(repr))
     }
+
+    fn has_key(value: Value<'v>) -> bool {
+        DictRepr::of_value(value).is_some()
+    }
+
+    #[cold]
+    fn mismatch(value: Value<'v>) -> (Ty, Option<String>) {
+        let why = DictRepr::of_value(value).and_then(|repr| {
+            repr.to_ref().iter().find_map(|(k, v)| {
+                if !K::matches(k) {
+                    Some(wrong_entry::<K>("a key", k))
+                } else if !V::matches(v) {
+                    let what = format!("the value of key `{}`", k.repr_for_type_error());
+                    Some(wrong_entry::<V>(&what, v))
+                } else {
+                    None
+                }
+            })
+        });
+        (Self::starlark_type_repr(), why)
+    }
 }
 
 /// Every value is a `typing.Any`, so no change to the dict's entries can invalidate the check.
@@ -151,22 +172,12 @@ impl<'v, K: StarlarkTypeExpr<'v>, V: StarlarkTypeExpr<'v>> UnpackValue<'v>
     }
 }
 
-impl<'v, K: StarlarkTypeExpr<'v>, V: StarlarkTypeExpr<'v>> UnionPayload<'v>
-    for StarlarkDict<'v, K, V>
+impl<'v, K: StarlarkTypeExpr<'v>, V: StarlarkTypeExpr<'v>> From<StarlarkDict<'v, K, V>>
+    for ValueOf<'v, StarlarkDict<'v, K, V>>
 {
-    type Expr = Self;
-
     #[inline]
-    fn from_value(value: Value<'v>) -> Option<Self> {
-        // Not `Self::get`, which is the dict's lookup of a key.
-        <Self as StarlarkTypeExpr<'v>>::get(value)
-    }
-}
-
-impl<'v, K, V> From<StarlarkDict<'v, K, V>> for Value<'v> {
-    #[inline]
-    fn from(dict: StarlarkDict<'v, K, V>) -> Value<'v> {
-        dict.repr.to_value()
+    fn from(dict: StarlarkDict<'v, K, V>) -> Self {
+        dict.handle()
     }
 }
 
@@ -222,7 +233,7 @@ impl<'v, K, V> StarlarkDict<'v, K, V> {
     /// iterated. Not public, for that panic: the crate's own code holds it across nothing
     /// that could read the dict.
     #[inline]
-    pub(crate) fn mutable(self) -> crate::Result<DictMut<'v>> {
+    pub(crate) fn mutable(self) -> anyhow::Result<DictMut<'v>> {
         self.repr.to_mut()
     }
 
@@ -542,6 +553,12 @@ impl<'v, K: StarlarkTypeExpr<'v>, V: StarlarkTypeExpr<'v>> ValueOf<'v, StarlarkD
     }
 }
 
+impl<'v, K: StarlarkTypeExpr<'v>, V: StarlarkTypeExpr<'v>> crate::values::type_expr::Keyed<'v>
+    for StarlarkDict<'v, K, V>
+{
+    type Key = StarlarkDict<'v>;
+}
+
 #[cfg(test)]
 mod tests {
     use crate::values::Heap;
@@ -583,7 +600,7 @@ mod tests {
     fn test_the_dict_type_and_a_dict_of_anything_are_one() {
         assert_eq!(
             <StarlarkDict as StarlarkTypeExpr>::starlark_type_repr(),
-            <StarlarkDict as crate::values::StarlarkType>::get_type_starlark_repr(),
+            crate::typing::Ty::dict(crate::typing::Ty::any(), crate::typing::Ty::any()),
         );
         Heap::temp(|heap| {
             let dict = heap.alloc(AllocDict([("a", 1)])).to_value();
@@ -619,8 +636,8 @@ mod tests {
             reading
                 .untyped()
                 .insert(
-                    ValueOf::new_unchecked(heap.alloc(1i32).to_value()),
-                    ValueOf::new_unchecked(dict),
+                    ValueOf::from(heap.alloc(1i32).to_value()),
+                    ValueOf::from(dict),
                 )
                 .unwrap();
             assert!(reading.iter().last().unwrap().is_err());

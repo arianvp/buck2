@@ -51,6 +51,8 @@ use crate::values::StarlarkValue;
 use crate::values::Trace;
 use crate::values::Tracer;
 use crate::values::UnpackValue;
+use crate::values::UnpackValueError;
+use crate::values::UnpackValueErrorInfallible;
 use crate::values::Value;
 use crate::values::ValueTyped;
 use crate::values::type_expr::StarlarkTypeExpr;
@@ -61,8 +63,8 @@ use crate::values::type_expr::StarlarkTypeExprStable;
 ///
 /// `T` is a [`StarlarkTypeExpr`], spelled as the type is: `Foo` for a nominal type, its view
 /// for a type with several representations,
-/// [`StarlarkList<'v, T>`](crate::values::list::StarlarkList) for `list[T]`, [`NoneOr<T>`](crate::values::none::NoneOr) for `None | T`, a
-/// `#[derive(UnpackValue)]` enum for a union. A `ValueOf<T>` is an `UnpackValue` and an
+/// [`StarlarkList<'v, T>`](crate::values::list::StarlarkList) for `list[T]`,
+/// `Either<A, B>` for a union, which for `None | T` is `Either<NoneType, T>`. A `ValueOf<T>` is an `UnpackValue` and an
 /// `AllocValue`, so it is both a parameter binding and a return type; and it is the field type
 /// for a Starlark value that Rust code holds on to, because it freezes to a `ValueOf` at the
 /// frozen brand after checking that the value still is a `T` (a mutable container may have been
@@ -102,7 +104,7 @@ impl<'v, T: StarlarkTypeExpr<'v>> ValueOf<'v, T> {
     #[inline]
     pub fn new_err(value: Value<'v>) -> crate::Result<Self> {
         Self::new(value)
-            .ok_or_else(|| crate::values::unpack::expected_type_error(value, T::starlark_type_repr))
+            .ok_or_else(|| crate::values::unpack::expected_type_error(value, T::mismatch))
     }
 
     /// `value`, which the caller knows to be a `T`: it was just checked, or just built from
@@ -160,6 +162,39 @@ impl<'v, T: StarlarkTypeExpr<'v>> ValueOf<'v, T> {
     pub fn try_get(self) -> crate::Result<T::Get> {
         T::get(self.0)
             .ok_or_else(|| crate::values::unpack::changed_since_checked_error::<T>(self.0))
+    }
+
+    /// The value as `C`, a conversion from `T`: what a parameter written `C` is bound as. For
+    /// a `T` whose check cannot be invalidated ([`StarlarkTypeExprStable`]) and a `C` that
+    /// cannot fail, so that a held value is read as the enum or the reference its users want:
+    ///
+    /// ```ignore
+    /// relative_to: ValueOf<'v, TypeOf<'v, RelativeOrigin<'v>>>,
+    /// ..
+    /// match relative_to.read::<RelativeOrigin>() { .. }
+    /// ```
+    #[inline]
+    pub fn read<C>(self) -> C
+    where
+        T: StarlarkTypeExprStable<'v>,
+        C: UnpackValue<'v, Type = T>,
+        C::Error: UnpackValueErrorInfallible,
+    {
+        match C::unpack(self, self.get()) {
+            Ok(x) => x,
+            Err(e) => UnpackValueErrorInfallible::into_infallible(e),
+        }
+    }
+
+    /// The value as `C`, a conversion from `T`, with the value re-checked as for
+    /// [`try_get`](Self::try_get). An error if the value is no longer a `T`, or if `C`'s
+    /// conversion fails.
+    #[inline]
+    pub fn convert<C: UnpackValue<'v, Type = T>>(self) -> crate::Result<C> {
+        match C::unpack(self, self.try_get()?) {
+            Ok(x) => Ok(x),
+            Err(e) => Err(UnpackValueError::into_error(e)),
+        }
     }
 
     /// A value of `T` made from `builder`: a representation of `T`, or anything else that

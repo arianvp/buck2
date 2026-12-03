@@ -15,11 +15,15 @@
  * limitations under the License.
  */
 
+// What `#[derive(UnpackValue)]` writes into a crate has no `unsafe` in it.
+#![forbid(unsafe_code)]
+
 use either::Either;
 
 use crate as starlark;
 use crate::const_frozen_string;
 use crate::values::Heap;
+use crate::values::TypeOf;
 use crate::values::UnpackValue;
 use crate::values::Value;
 use crate::values::ValueOf;
@@ -40,6 +44,7 @@ use crate::values::typing::StarlarkIter;
 use crate::values::typing::StarlarkNever;
 
 #[derive(UnpackValue, Eq, PartialEq, Debug)]
+#[allow(clippy::empty_enums)]
 enum EmptyEnum {}
 
 #[derive(UnpackValue, Debug)]
@@ -74,17 +79,17 @@ fn test_accepts() {
     // A type takes itself.
     takes::<IntView, IntView, _>();
     // A union takes what an alternative takes.
-    takes::<NoneOr<IntView>, NoneType, _>();
-    takes::<NoneOr<IntView>, IntView, _>();
+    takes::<TypeOf<NoneOr<i32>>, NoneType, _>();
+    takes::<TypeOf<NoneOr<i32>>, IntView, _>();
     takes::<Either<IntView, StarlarkStr>, StarlarkStr, _>();
-    takes::<NoneOr<Either<IntView, StarlarkStr>>, StarlarkStr, _>();
-    takes::<IntOrStr, IntView, _>();
-    takes::<IntOrStr, StarlarkStr, _>();
-    takes::<TransparentIntOrStr, StarlarkStr, _>();
-    takes::<NoneOr<IntOrStrWhere>, StarlarkStr, _>();
+    takes::<TypeOf<NoneOr<Either<i32, &str>>>, StarlarkStr, _>();
+    takes::<TypeOf<IntOrStr>, IntView, _>();
+    takes::<TypeOf<IntOrStr>, StarlarkStr, _>();
+    takes::<TypeOf<TransparentIntOrStr>, StarlarkStr, _>();
+    takes::<TypeOf<NoneOr<IntOrStrWhere>>, StarlarkStr, _>();
     // The empty list and the empty dict.
     takes::<StarlarkList<StarlarkStr>, StarlarkList<StarlarkNever>, _>();
-    takes::<NoneOr<StarlarkList<StarlarkStr>>, StarlarkList<StarlarkNever>, _>();
+    takes::<TypeOf<NoneOr<StarlarkList<StarlarkStr>>>, StarlarkList<StarlarkNever>, _>();
     takes::<StarlarkIter<Value>, StarlarkList<StarlarkNever>, _>();
     takes::<StarlarkDict<StarlarkStr, IntView>, StarlarkDict<StarlarkNever, StarlarkNever>, _>();
 }
@@ -93,19 +98,22 @@ fn test_accepts() {
 fn test_starlark_type_repr() {
     assert_eq!(
         StarlarkNever::starlark_type_repr(),
-        EmptyEnum::starlark_type_repr()
+        TypeOf::<EmptyEnum>::starlark_type_repr()
     );
 
-    assert_eq!(IntView::starlark_type_repr(), JustInt::starlark_type_repr());
+    assert_eq!(
+        IntView::starlark_type_repr(),
+        TypeOf::<JustInt>::starlark_type_repr()
+    );
 
     assert_eq!(
         Either::<IntView, StarlarkStr>::starlark_type_repr(),
-        IntOrStr::starlark_type_repr()
+        TypeOf::<IntOrStr>::starlark_type_repr()
     );
 
     assert_eq!(
-        IntOrStr::starlark_type_repr(),
-        TransparentIntOrStr::starlark_type_repr(),
+        TypeOf::<IntOrStr>::starlark_type_repr(),
+        TypeOf::<TransparentIntOrStr>::starlark_type_repr(),
     );
 }
 
@@ -148,6 +156,30 @@ fn test_unpack_value() {
     assert_eq!("int 19", show(inner));
 }
 
+/// A variant holds any conversion, one that can fail included.
+#[derive(UnpackValue)]
+enum SmallIntOrStr<'v> {
+    Int(i32),
+    Str(&'v str),
+}
+
+#[test]
+fn test_variant_whose_conversion_fails() {
+    assert!(matches!(
+        SmallIntOrStr::unpack_value(Value::testing_new_int(7)),
+        Ok(Some(SmallIntOrStr::Int(7)))
+    ));
+    assert!(matches!(
+        SmallIntOrStr::unpack_value(const_frozen_string!("abc").at().to_value()),
+        Ok(Some(SmallIntOrStr::Str("abc")))
+    ));
+    Heap::temp(|heap| {
+        // An `int`, so of the union, and too large for the variant: the variant's error.
+        let big = heap.alloc(1i64 << 40).to_value();
+        assert!(SmallIntOrStr::unpack_value(big).is_err());
+    });
+}
+
 #[derive(UnpackValue)]
 enum StrOrContainer<'v> {
     Str(&'v str),
@@ -164,7 +196,7 @@ fn test_str_and_container_payloads() {
             Either<Either<StarlarkStr, StarlarkList>, StarlarkTuple>,
             Either<StarlarkDict, StarlarkSet>,
         >::starlark_type_repr(),
-        StrOrContainer::starlark_type_repr()
+        TypeOf::<StrOrContainer>::starlark_type_repr()
     );
 
     Heap::temp(|heap| {
@@ -190,4 +222,70 @@ fn test_str_and_container_payloads() {
         StrOrContainer::unpack_value_opt(set.as_ref().value()),
         Some(StrOrContainer::Set(s)) if s.iter().count() == 2
     ));
+}
+
+#[derive(UnpackValue)]
+#[expect(dead_code, reason = "only the conversion is used")]
+enum StrOrStrs<'v> {
+    Str(&'v str),
+    Strs(ValueOf<'v, StarlarkList<'v, StarlarkStr>>),
+}
+
+#[derive(UnpackValue)]
+#[expect(dead_code, reason = "only the conversion is used")]
+enum StrOrDictOrSet<'v> {
+    Str(&'v str),
+    Dict(ValueOf<'v, StarlarkDict<'v, StarlarkStr, IntView<'v>>>),
+    Set(ValueOf<'v, StarlarkSet<'v, StarlarkStr>>),
+}
+
+#[crate::starlark_module]
+fn union_functions(globals: &mut crate::environment::GlobalsBuilder) {
+    fn takes_str_or_strs<'v>(x: StrOrStrs<'v>) -> anyhow::Result<NoneType> {
+        match x {
+            StrOrStrs::Str(_) | StrOrStrs::Strs(_) => Ok(NoneType),
+        }
+    }
+
+    fn takes_str_or_dict_or_set<'v>(x: StrOrDictOrSet<'v>) -> anyhow::Result<NoneType> {
+        match x {
+            StrOrDictOrSet::Str(_) | StrOrDictOrSet::Dict(_) | StrOrDictOrSet::Set(_) => {
+                Ok(NoneType)
+            }
+        }
+    }
+}
+
+/// What the error says about an argument that is not of a parameter's union.
+#[test]
+fn test_error_for_a_value_that_is_not_of_the_union() {
+    let mut a = crate::assert::Assert::new();
+    a.globals_add(union_functions);
+    // A value of a type that no arm is for.
+    a.fail(
+        "takes_str_or_strs(1)",
+        "Type of parameter `x` doesn't match, expected `str | list[str]`, actual `int (repr: 1)`",
+    );
+    // A list, which one arm is for, with an item that is not a `str`.
+    a.fail(
+        r#"takes_str_or_strs(["a", 1])"#,
+        "Type of parameter `x` doesn't match, expected `list[str]`, actual `list (repr: [\"a\", 1])`: item 1 is `int (repr: 1)`, not a `str`",
+    );
+    a.fail(
+        r#""abc".startswith((1, "a"))"#,
+        "Type of parameter `prefix` doesn't match, expected `tuple[str, ...]`, actual `tuple (repr: (1, \"a\"))`: item 0 is `int (repr: 1)`, not a `str`",
+    );
+    // A dict and a set, with an entry that is not of the arm's.
+    a.fail(
+        r#"takes_str_or_dict_or_set({"a": "b"})"#,
+        "Type of parameter `x` doesn't match, expected `dict[str, int]`, actual `dict (repr: {\"a\": \"b\"})`: the value of key `\"a\"` is `string (repr: \"b\")`, not a `int`",
+    );
+    a.fail(
+        "takes_str_or_dict_or_set({1: 2})",
+        "Type of parameter `x` doesn't match, expected `dict[str, int]`, actual `dict (repr: {1: 2})`: a key is `int (repr: 1)`, not a `str`",
+    );
+    a.fail(
+        "takes_str_or_dict_or_set(set([1]))",
+        "Type of parameter `x` doesn't match, expected `set[str]`, actual `set (repr: set([1]))`: an item is `int (repr: 1)`, not a `str`",
+    );
 }

@@ -25,7 +25,6 @@ use crate::typing::Ty;
 use crate::values::AllocValue;
 use crate::values::Heap;
 use crate::values::Value;
-use crate::values::ValueOf;
 
 /// A Rust type that stands for a Starlark type expression.
 ///
@@ -35,8 +34,8 @@ use crate::values::ValueOf;
 /// `bool` is the Rust `bool`), for which
 /// [`#[starlark_value]`](crate::values::starlark_value) writes this impl,
 /// `list[T]` is [`StarlarkList<'v, T>`](crate::values::list::StarlarkList) and the other
-/// containers likewise, `A | B` is `Either<A, B>` or a `#[derive(UnpackValue)]` enum, `None | T` is
-/// [`NoneOr<T>`](crate::values::none::NoneOr), `typing.Any` is [`Value`], and so on. Each
+/// containers likewise, `A | B` is `Either<A, B>`, `None | T` is `Either<NoneType, T>`,
+/// `typing.Any` is [`Value`], and so on. Each
 /// Starlark type has one implementer, so that two Rust spellings never have to be reconciled;
 /// unions are the exception, since a union can be spelled in several orders. The handles to a
 /// value (`ValueTyped<T>`, `&T`, `&str` and the like) are what a type is read through,
@@ -58,12 +57,11 @@ pub trait StarlarkTypeExpr<'v>: Sized {
     /// What a value of this type is read through: `ValueTyped<'v, Foo>` for a nominal type with
     /// one representation, the view for one with several, the type itself for a container
     /// ([`StarlarkList`](crate::values::list::StarlarkList) and the other three),
-    /// `Option<T::Get>` for `NoneOr<T>`,
     /// `Either<A::Get, B::Get>` for a union.
     ///
-    /// For a [`StarlarkType`](crate::values::StarlarkType) it is a handle: it is copied freely
-    /// and converts back into the value it was read from. It is what the type's methods take
-    /// as their receiver.
+    /// For a [`StarlarkType`](crate::values::StarlarkType) it is copied freely and converts
+    /// into the handle of the value it was read from, a `ValueOf<'v, Self>`. It is what the
+    /// type's methods take as their receiver.
     type Get;
 
     /// `value` as this type's [`Get`](Self::Get), if it is of this type: exactly what a Starlark
@@ -77,6 +75,47 @@ pub trait StarlarkTypeExpr<'v>: Sized {
     fn matches(value: Value<'v>) -> bool {
         Self::get(value).is_some()
     }
+
+    /// Whether `value` is of the nominal type that this type's values are of, its
+    /// [key](Keyed): for `list[str]`, whether `value` is a list. For a type without a key,
+    /// whether `value` is of it. An error uses it to find the arm of a union that a value
+    /// was for.
+    fn has_key(value: Value<'v>) -> bool {
+        Self::matches(value)
+    }
+
+    /// For the error about a `value` that is not of this type: the type to say was expected,
+    /// and what about the value is not of it, where that can be said. A union says the arm
+    /// that has the value's key and not all of itself, and a list or a tuple at an item type
+    /// says which item is wrong.
+    #[cold]
+    fn mismatch(value: Value<'v>) -> (Ty, Option<String>) {
+        let _ = value;
+        (Self::starlark_type_repr(), None)
+    }
+}
+
+/// What a container says, for [`StarlarkTypeExpr::mismatch`], of the entry `value` that is not
+/// of its entry type `T`. `what` names the entry in the container.
+#[cold]
+pub(crate) fn wrong_entry<'v, T: StarlarkTypeExpr<'v>>(what: &str, value: Value<'v>) -> String {
+    let (ty, why) = T::mismatch(value);
+    format!(
+        "{what} is `{}`, not a `{ty}`{}",
+        value.to_string_for_type_error(),
+        match why {
+            Some(why) => format!(": {why}"),
+            None => String::new(),
+        },
+    )
+}
+
+/// What a list or a tuple at the item type `T` says of the first of `items` that is not a `T`,
+/// for [`StarlarkTypeExpr::mismatch`].
+#[cold]
+pub(crate) fn wrong_item<'v, T: StarlarkTypeExpr<'v>>(items: &[Value<'v>]) -> Option<String> {
+    let (i, item) = items.iter().enumerate().find(|(_, x)| !T::matches(**x))?;
+    Some(wrong_entry::<T>(&format!("item {i}"), *item))
 }
 
 /// A [`StarlarkTypeExpr`] whose verdict for a value cannot change over the value's lifetime.
@@ -85,7 +124,8 @@ pub trait StarlarkTypeExpr<'v>: Sized {
 /// immutable value, or a property of its type such as implementing a trait. It does not look
 /// into a mutable container, whose contents Starlark may change later: `list[int]` is a finer
 /// type than the representation `list`, and a check for it is not stable, while a check for
-/// `list` is. A [`ValueOf`] of such a type is read without re-checking.
+/// `list` is. A [`ValueOf`](crate::values::ValueOf) of such a type is read without
+/// re-checking.
 ///
 /// A nominal type's check is stable, so this is a supertrait of
 /// [`StarlarkType`](crate::values::StarlarkType), and
@@ -134,6 +174,21 @@ impl<'v, TLeft: StarlarkTypeExpr<'v>, TRight: StarlarkTypeExpr<'v>> StarlarkType
             None => TRight::get(value).map(Either::Right),
         }
     }
+
+    fn has_key(value: Value<'v>) -> bool {
+        TLeft::has_key(value) || TRight::has_key(value)
+    }
+
+    #[cold]
+    fn mismatch(value: Value<'v>) -> (Ty, Option<String>) {
+        if TLeft::has_key(value) {
+            TLeft::mismatch(value)
+        } else if TRight::has_key(value) {
+            TRight::mismatch(value)
+        } else {
+            (Self::starlark_type_repr(), None)
+        }
+    }
 }
 
 impl<'v, TLeft: StarlarkTypeExprStable<'v>, TRight: StarlarkTypeExprStable<'v>>
@@ -150,8 +205,7 @@ impl<'v, TLeft: StarlarkTypeExprHashable<'v>, TRight: StarlarkTypeExprHashable<'
 /// where a `Self` is wanted, without looking at the value.
 ///
 /// It holds for a type and itself, and for a union and whatever one of its alternatives takes:
-/// [`NoneOr<T>`](crate::values::none::NoneOr) takes `None` and what `T` takes, `Either<A, B>`
-/// what `A` or `B` takes, a `#[derive(UnpackValue)]` union what a variant takes, and a
+/// `Either<A, B>` takes what `A` or `B` takes, and a
 /// [recursive type](crate::values::recursive_type) what its expression takes.
 ///
 /// The one rule about values is for the empty list and dict, which are `list[typing.Never]`
@@ -160,8 +214,8 @@ impl<'v, TLeft: StarlarkTypeExprHashable<'v>, TRight: StarlarkTypeExprHashable<'
 /// `list[A | B]` does not take a `list[A]`, which would be wrong for a list that can change.
 ///
 /// `Path` says which of these it is, so that the impls do not overlap, and is always inferred:
-/// write `_`. Where a `T` fits in two ways, as `None` does in `NoneOr<Either<NoneType, A>>`,
-/// there is nothing to infer it from and the relation does not hold. So `typing.Any` inside a
+/// write `_`. Where a `T` fits in two ways, as `None` does in
+/// `Either<NoneType, Either<NoneType, A>>`, there is nothing to infer it from and the relation does not hold. So `typing.Any` inside a
 /// union takes only itself, not everything.
 #[diagnostic::on_unimplemented(
     message = "a value of type `{T}` is not of type `{Self}`",
@@ -175,16 +229,10 @@ pub mod accepts {
 
     /// The type itself.
     pub struct Itself;
-    /// `None`, of a `NoneOr<T>`.
-    pub struct IsNone;
-    /// What `T` takes, of a `NoneOr<T>`.
-    pub struct InOther<P>(PhantomData<P>);
     /// What `A` takes, of an `Either<A, B>`.
     pub struct InLeft<P>(PhantomData<P>);
     /// What `B` takes, of an `Either<A, B>`.
     pub struct InRight<P>(PhantomData<P>);
-    /// What variant `N` takes, of a `#[derive(UnpackValue)]` union.
-    pub struct InVariant<const N: usize, P>(PhantomData<P>);
     /// What the expression of a recursive type takes.
     pub struct Unfolded<P>(PhantomData<P>);
     /// The empty list or dict.
@@ -203,76 +251,254 @@ impl<'v, D, P, TLeft: StarlarkTypeExpr<'v>, TRight: Accepts<'v, D, P>>
 {
 }
 
-/// What a variant of a `#[derive(UnpackValue)]` union holds: a [`ValueOf`] of a type
-/// expression, a type expression that is its own [`Get`](StarlarkTypeExpr::Get), such as a
-/// view, or a reference that a type is read through, such as `&str`. The derive reads the
-/// type expression off the payload to test the variant.
-pub trait UnionPayload<'v>: Sized {
-    /// The type expression the payload stands for.
-    type Expr: StarlarkTypeExpr<'v>;
-
-    /// The payload, if `value` is of the type.
-    fn from_value(value: Value<'v>) -> Option<Self>;
+/// A type expression whose values are all of one nominal type, its key. A nominal type is its
+/// own key, which [`#[starlark_value]`](crate::values::starlark_value) says for it, and a
+/// container at an item type has the container's: `list[str]` has the key `list`.
+///
+/// A union gives a value to an arm by the value's nominal type; what the arm then asks of
+/// the value, such as what a list's items are, is the arm's own check. So no two arms of a
+/// union have one key: [`DistinctArms`]. A `list[A] | list[B]` is written as one arm,
+/// `list[A | B]`, and what uses it asks the items which it is.
+///
+/// A type expression without a key is an [`OpenArm`].
+pub trait Keyed<'v>: StarlarkTypeExpr<'v> {
+    /// The nominal type every value of this type expression is of.
+    type Key;
 }
 
-impl<'v, T: StarlarkTypeExpr<'v>> UnionPayload<'v> for ValueOf<'v, T> {
-    type Expr = T;
+/// A type expression that values of any nominal type may be of: a predicate type,
+/// `typing.Any`, an iterable, a callable. It has no [key](Keyed).
+///
+/// A union has at most one open arm, and it is the last: [`OpenArmLast`]. It is the `else` of
+/// the union. A value that is of the union and of none of the arms with a key is of the open
+/// arm, with nothing asked of the value. Two open arms would have to be told apart by asking
+/// the value whether it is of the first, and a value can be of both.
+pub trait OpenArm<'v>: StarlarkTypeExpr<'v> {}
 
-    #[inline]
-    fn from_value(value: Value<'v>) -> Option<Self> {
-        ValueOf::new(value)
-    }
+/// The paths of [`HasArm`] and [`DistinctArms`]. They are inferred: write `_`.
+pub mod arms {
+    use std::marker::PhantomData;
+
+    /// The type expression itself, which has a key.
+    pub struct Here;
+    /// The type expression itself, which is open.
+    pub struct HereOpen;
+    /// An arm of the left side of an `Either`.
+    pub struct Left<P>(PhantomData<P>);
+    /// An arm of the right side of an `Either`.
+    pub struct Right<P>(PhantomData<P>);
+    /// An arm of the expression of a recursive type.
+    pub struct Unfolded<P>(PhantomData<P>);
+    /// Both sides of a union.
+    pub struct Both<A, B>(PhantomData<(A, B)>);
 }
 
-/// The type expressions that are their own handle are payloads as themselves. (A blanket impl
-/// over `Get = Self` does not normalize for a `T` that carries `'v`, so each says so.)
-macro_rules! union_payload_is_self {
-    ($(impl[$($g:tt)*] $t:ty $(where [$($w:tt)*])?;)*) => {$(
-        impl<$($g)*> UnionPayload<'v> for $t $(where $($w)*)? {
-            type Expr = $t;
+/// This type expression has an arm whose key is `K`, or an open arm that is `K`: itself, or
+/// for a union one of its alternatives. `P` says which arm; where two arms have the key
+/// there is nothing to infer it from, which is how [`DistinctArms`] fails.
+pub trait HasArm<'v, K, P> {}
 
-            #[inline]
-            fn from_value(value: Value<'v>) -> Option<Self> {
-                <$t as StarlarkTypeExpr<'v>>::get(value)
-            }
-        }
-    )*};
+impl<'v, T: Keyed<'v>> HasArm<'v, T::Key, arms::Here> for T {}
+
+impl<'v, T: OpenArm<'v>> HasArm<'v, T, arms::HereOpen> for T {}
+
+impl<'v, K, P, A: HasArm<'v, K, P>, B> HasArm<'v, K, arms::Left<P>> for Either<A, B> {}
+
+impl<'v, K, P, A, B: HasArm<'v, K, P>> HasArm<'v, K, arms::Right<P>> for Either<A, B> {}
+
+/// Every arm of this type expression is the only arm of the union `U` with its key, and no
+/// open arm of it is in `U` twice. A union keeps the rule of [`Keyed`] when
+/// `U: DistinctArms<'v, U, _>`. That is asked of the type of every parameter and receiver of a
+/// native function, of the expression of a
+/// [recursive type](crate::starlark_recursive_type), and of the union a
+/// `#[derive(UnpackValue)]` enum converts from:
+///
+/// ```
+/// # use starlark::values::{UnpackValue, ValueOf};
+/// # use starlark::values::int::IntView;
+/// # use starlark::values::list::StarlarkList;
+/// # use starlark::values::string::StarlarkStr;
+/// # use either::Either;
+/// #[derive(UnpackValue)]
+/// enum StrOrList<'v> {
+///     Str(&'v str),
+///     List(ValueOf<'v, StarlarkList<'v, Either<StarlarkStr, IntView<'v>>>>),
+/// }
+/// ```
+///
+/// Two arms that are both a list do not compile:
+///
+/// ```compile_fail
+/// # use starlark::values::{UnpackValue, ValueOf};
+/// # use starlark::values::int::IntView;
+/// # use starlark::values::list::StarlarkList;
+/// # use starlark::values::string::StarlarkStr;
+/// #[derive(UnpackValue)]
+/// enum StrsOrInts<'v> {
+///     Strs(ValueOf<'v, StarlarkList<'v, StarlarkStr>>),
+///     Ints(ValueOf<'v, StarlarkList<'v, IntView<'v>>>),
+/// }
+/// ```
+///
+/// A union written in place as the type of a parameter is asked as well. This compiles:
+///
+/// ```
+/// # use either::Either;
+/// # use starlark::environment::GlobalsBuilder;
+/// # use starlark::starlark_module;
+/// # use starlark::values::int::IntView;
+/// # use starlark::values::list::StarlarkList;
+/// # use starlark::values::string::StarlarkStr;
+/// #[starlark_module]
+/// fn globals(builder: &mut GlobalsBuilder) {
+///     fn count<'v>(
+///         x: Either<&'v str, StarlarkList<'v, Either<StarlarkStr, IntView<'v>>>>,
+///     ) -> starlark::Result<i32> {
+///         Ok(x.either(|_| 1, |list| list.len() as i32))
+///     }
+/// }
+/// ```
+///
+/// and this does not:
+///
+/// ```compile_fail
+/// # use either::Either;
+/// # use starlark::environment::GlobalsBuilder;
+/// # use starlark::starlark_module;
+/// # use starlark::values::int::IntView;
+/// # use starlark::values::list::StarlarkList;
+/// # use starlark::values::string::StarlarkStr;
+/// #[starlark_module]
+/// fn globals(builder: &mut GlobalsBuilder) {
+///     fn count<'v>(
+///         x: Either<StarlarkList<'v, StarlarkStr>, StarlarkList<'v, IntView<'v>>>,
+///     ) -> starlark::Result<i32> {
+///         Ok(x.either(|list| list.len() as i32, |list| list.len() as i32))
+///     }
+/// }
+/// ```
+///
+/// The rule is asked of a union whose alternatives are known. Nothing writes a union over a
+/// type parameter of its own, so there is no rule for one.
+#[diagnostic::on_unimplemented(
+    message = "`{Self}` cannot be an arm of a union: it says neither what its key is (`Keyed`) nor that it is open (`OpenArm`)",
+    label = "an arm of a union"
+)]
+pub trait DistinctArms<'v, U, P> {}
+
+impl<'v, U, P, T: Keyed<'v>> DistinctArms<'v, U, (arms::Here, P)> for T where
+    U: HasArm<'v, T::Key, P>
+{
 }
 
-union_payload_is_self! {
-    impl['v] Value<'v>;
-    impl['v] crate::values::typing::TypeType;
-    impl['v, P: crate::values::typing::StarlarkCallableParamSpec, R: StarlarkTypeExpr<'static>]
-        crate::values::typing::StarlarkCallable<'v, P, R>;
+impl<'v, U, P, T: OpenArm<'v>> DistinctArms<'v, U, (arms::HereOpen, P)> for T where
+    U: HasArm<'v, T, P>
+{
 }
 
-/// A conversion that cannot fail and gives the reference its type is read through is a payload
-/// as well: the variant then holds what the read found, and the arm does not read again.
-macro_rules! union_payload_is_conversion {
-    ($($t:ty;)*) => {$(
-        impl<'v> UnionPayload<'v> for $t {
-            type Expr = <$t as crate::values::UnpackValue<'v>>::Type;
-
-            #[inline]
-            fn from_value(value: Value<'v>) -> Option<Self> {
-                <$t as crate::values::UnpackValue<'v>>::unpack_value_opt(value)
-            }
-        }
-    )*};
+impl<'v, U, PA, PB, A: DistinctArms<'v, U, PA>, B: DistinctArms<'v, U, PB>>
+    DistinctArms<'v, U, arms::Both<PA, PB>> for Either<A, B>
+{
 }
 
-union_payload_is_conversion! {
-    &'v str;
+/// Compiles if the union `U` keeps the rule of [`DistinctArms`]. For generated code.
+#[doc(hidden)]
+pub const fn union_arms_have_distinct_keys<'v, U: DistinctArms<'v, U, P>, P>() {}
+
+/// Every arm of this type expression has a key: none is [open](OpenArm). It is what the arms
+/// before the last of a union have to be, for [`OpenArmLast`].
+#[diagnostic::on_unimplemented(
+    message = "`{Self}` has no key, so it can only be the last arm of a union",
+    label = "an arm that is not the last",
+    note = "a union has at most one arm that values of any type may be of (a predicate type, `typing.Any`, an iterable, a callable), and it comes after the arms that are chosen by a value's type"
+)]
+pub trait KeyedArms<'v, P> {}
+
+impl<'v, T: Keyed<'v>> KeyedArms<'v, arms::Here> for T {}
+
+impl<'v, PA, PB, A: KeyedArms<'v, PA>, B: KeyedArms<'v, PB>> KeyedArms<'v, arms::Both<PA, PB>>
+    for Either<A, B>
+{
 }
 
-/// `None` carries nothing, so the unit value is as good a payload as its handle.
-impl<'v> UnionPayload<'v> for crate::values::none::NoneType {
-    type Expr = crate::values::none::NoneType;
+/// The arms of this type expression are arms with a key, and then at most one
+/// [open](OpenArm) arm. It is asked where [`DistinctArms`] is, as of the union a
+/// `#[derive(UnpackValue)]` enum converts from:
+///
+/// ```
+/// # use starlark::values::{UnpackValue, Value, ValueOf};
+/// # use starlark::values::string::StarlarkStr;
+/// #[derive(UnpackValue)]
+/// enum StrOrElse<'v> {
+///     Str(ValueOf<'v, StarlarkStr>),
+///     Else(Value<'v>),
+/// }
+/// ```
+///
+/// With the open arm first, it does not compile:
+///
+/// ```compile_fail
+/// # use starlark::values::{UnpackValue, Value, ValueOf};
+/// # use starlark::values::string::StarlarkStr;
+/// #[derive(UnpackValue)]
+/// enum ElseOrStr<'v> {
+///     Else(Value<'v>),
+///     Str(ValueOf<'v, StarlarkStr>),
+/// }
+/// ```
+///
+/// Neither does a parameter whose open arm is first. With the arms the other way around, it
+/// does:
+///
+/// ```compile_fail
+/// # use either::Either;
+/// # use starlark::environment::GlobalsBuilder;
+/// # use starlark::starlark_module;
+/// # use starlark::values::Value;
+/// #[starlark_module]
+/// fn globals(builder: &mut GlobalsBuilder) {
+///     fn is_str<'v>(x: Either<Value<'v>, &'v str>) -> starlark::Result<bool> {
+///         Ok(x.is_right())
+///     }
+/// }
+/// ```
+///
+/// ```
+/// # use either::Either;
+/// # use starlark::environment::GlobalsBuilder;
+/// # use starlark::starlark_module;
+/// # use starlark::values::Value;
+/// #[starlark_module]
+/// fn globals(builder: &mut GlobalsBuilder) {
+///     fn is_str<'v>(x: Either<&'v str, Value<'v>>) -> starlark::Result<bool> {
+///         Ok(x.is_left())
+///     }
+/// }
+/// ```
+#[diagnostic::on_unimplemented(
+    message = "the arms of `{Self}` are not arms with a key and then at most one open arm",
+    label = "an open arm has to be the last arm",
+    note = "a union has at most one arm that values of any type may be of (a predicate type, `typing.Any`, an iterable, a callable), and it comes after the arms that are chosen by a value's type"
+)]
+pub trait OpenArmLast<'v, P> {}
 
-    #[inline]
-    fn from_value(value: Value<'v>) -> Option<Self> {
-        value.is_none().then_some(crate::values::none::NoneType)
-    }
+impl<'v, T: Keyed<'v>> OpenArmLast<'v, arms::Here> for T {}
+
+impl<'v, T: OpenArm<'v>> OpenArmLast<'v, arms::HereOpen> for T {}
+
+impl<'v, PA, PB, A: KeyedArms<'v, PA>, B: OpenArmLast<'v, PB>> OpenArmLast<'v, arms::Both<PA, PB>>
+    for Either<A, B>
+{
+}
+
+/// Compiles if the union `U` keeps the rule of [`OpenArmLast`]. For generated code.
+#[doc(hidden)]
+pub const fn union_has_its_open_arm_last<'v, U: OpenArmLast<'v, P>, P>() {}
+
+impl<'v> OpenArm<'v> for Value<'v> {}
+
+impl<'v> Keyed<'v> for crate::values::typing::StarlarkNever {
+    type Key = Self;
 }
 
 /// `typing.Never`: nothing is of it, so its handle has no values either.
@@ -312,7 +538,6 @@ mod tests {
     use crate::values::dict::StarlarkDict;
     use crate::values::list::AllocList;
     use crate::values::list::StarlarkList;
-    use crate::values::none::NoneOr;
     use crate::values::none::NoneType;
     use crate::values::set::StarlarkSet;
     use crate::values::string::str_type::StarlarkStr;
@@ -418,7 +643,7 @@ mod tests {
             agrees::<StarlarkTuple<IntView>>(&vs);
             agrees::<(IntView, IntView)>(&vs);
             agrees::<(IntView, StarlarkStr)>(&vs);
-            agrees::<NoneOr<StarlarkStr>>(&vs);
+            agrees::<Either<NoneType, StarlarkStr>>(&vs);
             agrees::<Either<bool, StarlarkStr>>(&vs);
             agrees::<StarlarkIter<IntView>>(&vs);
         });

@@ -15,13 +15,12 @@
  * limitations under the License.
  */
 
-mod fun;
+pub(crate) mod fun;
 
 use proc_macro2::TokenStream;
 use quote::format_ident;
 use quote::quote;
 
-use crate::module::parse::ModuleKind;
 use crate::module::render::fun::render_fun;
 use crate::module::simple_param::SimpleParam;
 use crate::module::typ::SpecialParam;
@@ -30,10 +29,36 @@ use crate::module::typ::StarConst;
 use crate::module::typ::StarGenerics;
 use crate::module::typ::StarModule;
 use crate::module::typ::StarStmt;
+use crate::module::typ::StarTable;
 use crate::module::util::ident_string;
 
 pub(crate) fn render(x: StarModule) -> syn::Result<TokenStream> {
     render_impl(x)
+}
+
+/// The module as a plain function that declares its functions to a `NativeConstructorSink`,
+/// with no static behind it: what `#[starlark(constructor)]` of a `#[starlark_value]` block
+/// becomes.
+pub(crate) fn render_constructor(x: StarModule) -> syn::Result<TokenStream> {
+    let StarModule {
+        mut input,
+        docstring: _,
+        stmts,
+        generics,
+    } = x;
+    let stmts: Vec<_> = stmts
+        .into_iter()
+        .map(|s| render_stmt(s, &generics))
+        .collect::<syn::Result<_>>()?;
+    input.sig.inputs = syn::parse_quote! {
+        globals_builder: &mut starlark::__derive_refs::NativeConstructorSink
+    };
+    input.block = syn::parse_quote! {
+        {
+            #( #stmts; )*
+        }
+    };
+    Ok(quote! { #input })
 }
 
 fn render_impl(x: StarModule) -> syn::Result<TokenStream> {
@@ -41,16 +66,11 @@ fn render_impl(x: StarModule) -> syn::Result<TokenStream> {
         mut input,
         docstring,
         stmts,
-        module_kind,
         generics,
     } = x;
-    let module_name = input.sig.ident.to_string();
-    if module_kind == ModuleKind::Methods {
-        return render_methods(input, docstring, stmts, &generics, &module_name);
-    }
     let stmts: Vec<_> = stmts
         .into_iter()
-        .map(|s| render_stmt(s, &generics, &module_name))
+        .map(|s| render_stmt(s, &generics))
         .collect::<syn::Result<_>>()?;
     let set_docstring = docstring.map(|ds| quote!(globals_builder.set_docstring(#ds);));
 
@@ -99,62 +119,43 @@ fn member_table_slots(members: usize) -> usize {
         .next_power_of_two()
 }
 
-/// A module of methods is a `static` table of its members. The function the author wrote is
-/// kept, as what the block of a type names.
-fn render_methods(
-    mut input: syn::ItemFn,
-    docstring: Option<String>,
-    stmts: Vec<StarStmt>,
-    generics: &StarGenerics,
-    module_name: &str,
-) -> syn::Result<TokenStream> {
-    if !input.sig.generics.params.is_empty() {
-        return Err(syn::Error::new_spanned(
-            &input.sig.generics,
-            "a module of methods is a `static`, so it cannot be generic",
-        ));
-    }
-    let members: Vec<syn::Expr> = stmts
+/// A table of members is a `static`, as it is written. What the macro adds is the number of
+/// slots, which is part of the table's type.
+pub(crate) fn render_table(x: StarTable) -> syn::Result<TokenStream> {
+    let StarTable {
+        attrs,
+        vis,
+        name,
+        mut ty,
+        members,
+    } = x;
+    let generics = StarGenerics::new(syn::Generics::default());
+    let members: Vec<syn::Expr> = members
         .into_iter()
-        .map(|s| render_stmt(s, generics, module_name))
+        .map(|s| render_stmt(s, &generics))
         .collect::<syn::Result<_>>()?;
     let slots = member_table_slots(members.len());
-    let docstring: syn::Expr = match docstring {
-        Some(d) => render_some(syn::parse_quote! { #d }),
-        None => render_none(),
-    };
-
-    let vis = input.vis.clone();
-    let table_name = format_ident!("{}_MEMBERS", module_name.to_uppercase());
-    let slots_name = format_ident!("{}_SLOTS", module_name.to_uppercase());
-    // A static table is not built, so the function has nothing to do and cannot be called;
-    // it is kept as what `methods = path` names.
-    input.block = syn::parse_quote! { {} };
-    if let Some(syn::FnArg::Typed(arg)) = input.sig.inputs.first_mut() {
-        arg.pat = syn::parse_quote! { _ };
+    // `MemberTable<T>` becomes `MemberTable<T, [Member; slots]>`.
+    if let Some(syn::PathSegment {
+        arguments: syn::PathArguments::AngleBracketed(args),
+        ..
+    }) = ty.path.segments.last_mut()
+    {
+        args.args
+            .push(syn::parse_quote! { [starlark::environment::Member; #slots] });
     }
-    input.attrs.push(syn::parse_quote! { #[allow(dead_code)] });
 
     Ok(quote! {
-        /// The number of slots of the module's table, for a table that is put together from
-        /// several modules.
-        #[doc(hidden)]
-        #[allow(dead_code)]
-        #vis const #slots_name: usize = #slots;
-
-        #vis static #table_name:
-            starlark::environment::MemberTable<[starlark::environment::Member; #slots_name]> =
-            starlark::environment::MemberTable::new(#docstring, [ #( #members ),* ]);
-
-        #input
+        #( #attrs )*
+        #vis static #name: #ty = starlark::environment::MemberTable::new([ #( #members ),* ]);
     })
 }
 
-fn render_stmt(x: StarStmt, generics: &StarGenerics, module_name: &str) -> syn::Result<syn::Expr> {
+fn render_stmt(x: StarStmt, generics: &StarGenerics) -> syn::Result<syn::Expr> {
     match x {
         StarStmt::Const(x) => Ok(render_const(x)),
-        StarStmt::Attr(x) => Ok(render_attr(x, generics, module_name)),
-        StarStmt::Fun(x) => render_fun(x, module_name),
+        StarStmt::Attr(x) => Ok(render_attr(x, generics)),
+        StarStmt::Fun(x) => render_fun(x),
         StarStmt::BuilderCall(x) => Ok(syn::Expr::MethodCall(x)),
     }
 }
@@ -168,14 +169,13 @@ fn render_const(x: StarConst) -> syn::Expr {
 }
 
 /// A block with the attribute's items in it, whose value is the `Member`.
-fn render_attr(x: StarAttr, generics: &StarGenerics, module_name: &str) -> syn::Expr {
+fn render_attr(x: StarAttr, generics: &StarGenerics) -> syn::Expr {
     let StarAttr {
         name,
         this,
         heap,
         attrs,
         return_type,
-        speculative_exec_safe,
         body,
         docstring,
     } = x;
@@ -222,7 +222,6 @@ fn render_attr(x: StarAttr, generics: &StarGenerics, module_name: &str) -> syn::
     let outer: syn::ItemFn = syn::parse_quote! {
         #[allow(non_snake_case)]
         fn #name #generic_decls(
-            _ignored: std::option::Option<starlark::values::Value<'v>>,
             #this_value: starlark::values::Value<'v>,
             heap: starlark::values::Heap<'v>,
         ) -> starlark::Result<starlark::values::Value<'v>>
@@ -233,26 +232,17 @@ fn render_attr(x: StarAttr, generics: &StarGenerics, module_name: &str) -> syn::
         }
     };
 
-    let registered_as = format!("{module_name}::{name_str}");
     syn::parse_quote! {
         {
             #inner
             #outer
 
-            static __STARLARK_MEMBER: starlark::environment::AttributeStatic =
-                starlark::environment::AttributeStatic::new(
-                    #speculative_exec_safe,
+            static __STARLARK_MEMBER: starlark::environment::NativeAttribute =
+                starlark::environment::NativeAttribute::new(
                     #docstring,
                     || starlark::values::type_expr::type_repr_from_attr_impl(#name_inner #turbofish),
                     #name #turbofish,
                 );
-            starlark::__derive_refs::inventory::submit! {
-                starlark::__derive_refs::StaticValueEntry::new(
-                    concat!(file!(), "::", #registered_as),
-                    line!(),
-                    || __STARLARK_MEMBER.value(),
-                )
-            }
             starlark::environment::Member::attribute(#name_str, &__STARLARK_MEMBER)
         }
     }

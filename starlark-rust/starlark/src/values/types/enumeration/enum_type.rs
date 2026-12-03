@@ -24,18 +24,26 @@ use std::sync::Arc;
 use allocative::Allocative;
 use display_container::fmt_container;
 use dupe::Dupe;
+use itertools::Itertools;
 use mini_map::MiniFixedSortedMap;
 use once_cell::unsync::OnceCell;
 use starlark_derive::NoSerialize;
 use starlark_derive::StarlarkRepresentations;
 use starlark_derive::Trace;
-use starlark_derive::starlark_module;
 use starlark_derive::starlark_value;
 use starlark_map::small_map::SmallMap;
 
 use crate as starlark;
 use crate::any::ProvidesStaticType;
-use crate::environment::MethodsBuilder;
+use crate::docs::DocFunction;
+use crate::docs::DocItem;
+use crate::docs::DocMember;
+use crate::docs::DocParam;
+use crate::docs::DocParams;
+use crate::docs::DocProperty;
+use crate::docs::DocReturn;
+use crate::docs::DocString;
+use crate::docs::DocType;
 use crate::eval::Arguments;
 use crate::eval::Evaluator;
 use crate::pagable::starlark_deserialize::StarlarkDeserialize;
@@ -47,20 +55,21 @@ use crate::typing::Ty;
 use crate::typing::callable::TyCallable;
 use crate::typing::starlark_value::TyStarlarkValue;
 use crate::typing::user::TyUser;
-use crate::typing::user::TyUserFields;
 use crate::typing::user::TyUserIndex;
 use crate::typing::user::TyUserParams;
 use crate::values::Freeze;
 use crate::values::FreezeResult;
 use crate::values::Freezer;
+use crate::values::FrozenHeap;
 use crate::values::Heap;
 use crate::values::StarlarkType;
+use crate::values::StarlarkTypeExpr;
 use crate::values::StarlarkValue;
 use crate::values::StringValue;
 use crate::values::Value;
+use crate::values::ValueOf;
 use crate::values::ValueTyped;
 use crate::values::dict::value::ValueStr;
-use crate::values::enumeration::matcher::EnumTypeMatcher;
 use crate::values::enumeration::ty_enum_type::TyEnumData;
 use crate::values::enumeration::value::EnumValue;
 use crate::values::function::FUNCTION_TYPE;
@@ -68,7 +77,6 @@ use crate::values::index::convert_index;
 use crate::values::list::AllocList;
 use crate::values::types::type_instance_id::StarlarkTypeIdDomain;
 use crate::values::types::type_instance_id::TypeInstanceId;
-use crate::values::typing::type_compiled::type_matcher_factory::TypeMatcherFactory;
 
 #[derive(thiserror::Error, Debug)]
 enum EnumError {
@@ -197,37 +205,35 @@ impl<'v> StarlarkDeserialize<'v> for FrozenEnumType<'v> {
     }
 }
 
-crate::register_simple_vtable_entry!(FrozenEnumType<'static>);
-// SAFETY: The vtable entry is registered above. The deser type id is
-// lifetime-erased, so the `'static` instantiation covers all heap lifetimes.
-unsafe impl<'v> crate::__derive_refs::VtableRegistered for FrozenEnumType<'v> {}
-
-impl<'v> EnumType<'v> {
-    pub(super) fn new(
-        elements: Vec<StringValue<'v>>,
-        heap: Heap<'v>,
+impl<'v, V: EnumVariant> EnumTypeGen<'v, V> {
+    /// An enum type and its values, which point at each other. `alloc_type` and
+    /// `alloc_value` allocate them, in the heap of `elements`.
+    fn new_with(
         id: TypeInstanceId,
-    ) -> crate::Result<ValueTyped<'v, EnumType<'v>>> {
+        ty_enum_data: V,
+        elements: Vec<StringValue<'v>>,
+        alloc_type: impl FnOnce(Self) -> ValueTyped<'v, Self>,
+        alloc_value: impl Fn(EnumValue<'v>) -> Value<'v>,
+    ) -> crate::Result<ValueTyped<'v, Self>>
+    where
+        Self: StarlarkValue<'v>,
+    {
         // We are constructing the enum and all elements in one go.
         // They both point at each other, which adds to the complexity.
-        let typ = heap.alloc_representation(EnumType {
+        let typ = alloc_type(EnumTypeGen {
             id,
-            ty_enum_data: EnumVariantUnfrozen {
-                data: OnceCell::new(),
-            },
+            ty_enum_data,
             elements: UnsafeCell::new(SmallMap::new()),
         });
 
         let mut res = SmallMap::with_capacity(elements.len());
         for (i, x) in elements.iter().enumerate() {
-            let v = heap
-                .alloc(EnumValue {
-                    id,
-                    typ: typ.to_value(),
-                    index: i as i32,
-                    value: x.to_value(),
-                })
-                .to_value();
+            let v = alloc_value(EnumValue {
+                id,
+                typ: typ.to_value(),
+                index: i as i32,
+                value: x.to_value(),
+            });
             if res.insert_hashed(x.to_value().get_hashed()?, v).is_some() {
                 return Err(crate::Error::new_other(EnumError::DuplicateEnumValue(
                     x.to_string(),
@@ -241,6 +247,47 @@ impl<'v> EnumType<'v> {
             *typ.elements.get() = res;
         }
         Ok(typ)
+    }
+}
+
+impl<'v> EnumType<'v> {
+    pub(super) fn new(
+        elements: Vec<StringValue<'v>>,
+        heap: Heap<'v>,
+        id: TypeInstanceId,
+    ) -> crate::Result<ValueTyped<'v, EnumType<'v>>> {
+        Self::new_with(
+            id,
+            EnumVariantUnfrozen {
+                data: OnceCell::new(),
+            },
+            elements,
+            |typ| heap.alloc_representation(typ),
+            |value| heap.alloc(value).to_value(),
+        )
+    }
+}
+
+impl<'v> FrozenEnumType<'v> {
+    /// An enum type that is frozen and called `name` from the start, where one made by
+    /// `enum(..)` is named by the first variable it is assigned to and frozen with its
+    /// module. It is what an enum type [declared in Rust](crate::values::enumeration::declared)
+    /// is.
+    pub(super) fn named(
+        name: &str,
+        id: TypeInstanceId,
+        elements: &[&str],
+        heap: FrozenHeap<'v>,
+    ) -> crate::Result<ValueTyped<'v, FrozenEnumType<'v>>> {
+        Self::new_with(
+            id,
+            EnumVariantFrozen {
+                data: Some(named_type_data(name, id, elements.iter().copied())?),
+            },
+            elements.iter().map(|x| heap.alloc_str(x)).collect(),
+            |typ| heap.alloc_representation(typ),
+            |value| heap.alloc_representation(value).to_value(),
+        )
     }
 }
 
@@ -259,62 +306,15 @@ impl<'v, V: EnumVariant + ?Sized> EnumTypeGen<'v, V> {
     /// What `export_as` does: give the type its name, once.
     fn export_as(&self, variable_name: &str) -> crate::Result<()> {
         self.ty_enum_data.get_or_init_ty(&|| {
-            let ty_enum_value = Ty::custom(TyUser::new(
-                variable_name.to_owned(),
-                TyStarlarkValue::new::<EnumValue>(),
-                self.id,
-                TyUserParams {
-                    matcher: Some(TypeMatcherFactory::new(EnumTypeMatcher { id: self.id })),
-                    ..TyUserParams::default()
-                },
-            )?);
-
             // The unwrap here is safe because the new() method requires the elements be
             // of type StringValue<'v>
-            let fields_map: MiniFixedSortedMap<String, Ty> = self
-                .elements()
-                .keys()
-                .map(|key| {
-                    (
-                        key.to_value().unpack_str().unwrap().to_owned(),
-                        ty_enum_value.dupe(),
-                    )
-                })
-                .collect();
-
-            let ty_enum_type = Ty::custom(TyUser::new(
-                format!("enum[{variable_name}]"),
-                TyStarlarkValue::new::<EnumType>(),
-                TypeInstanceId::from_identity(StarlarkTypeIdDomain::EnumTypeOfType, &self.id),
-                TyUserParams {
-                    fields: TyUserFields {
-                        known: fields_map,
-                        unknown: false,
-                    },
-                    index: Some(TyUserIndex {
-                        index: Ty::int(),
-                        result: ty_enum_value.dupe(),
-                    }),
-                    iter_item: Some(ty_enum_value.dupe()),
-                    callable: Some(TyCallable::new(
-                        ParamSpec::pos_only(
-                            [
-                                // TODO(nga): we can do better parameter type.
-                                Ty::any(),
-                            ],
-                            [],
-                        ),
-                        ty_enum_value.dupe(),
-                    )),
-                    ..TyUserParams::default()
-                },
-            )?);
-            Ok(Arc::new(TyEnumData {
-                name: variable_name.to_owned(),
-                id: self.id,
-                ty_enum_value,
-                ty_enum_type,
-            }))
+            named_type_data(
+                variable_name,
+                self.id,
+                self.elements()
+                    .keys()
+                    .map(|key| key.to_value().unpack_str().unwrap()),
+            )
         })
     }
 
@@ -327,6 +327,58 @@ impl<'v, V: EnumVariant + ?Sized> EnumTypeGen<'v, V> {
             ))),
         }
     }
+}
+
+/// What an enum type called `name` knows once it has the name: the name, and the types of a
+/// value and of the type itself.
+fn named_type_data<'a>(
+    name: &str,
+    id: TypeInstanceId,
+    elements: impl Iterator<Item = &'a str>,
+) -> crate::Result<Arc<TyEnumData>> {
+    let ty_enum_value = Ty::user(TyUser::new(
+        name.to_owned(),
+        TyStarlarkValue::new::<EnumValue>(),
+        id,
+        TyUserParams {
+            ..TyUserParams::default()
+        },
+    )?);
+
+    let fields_map: MiniFixedSortedMap<String, Ty> = elements
+        .map(|element| (element.to_owned(), ty_enum_value.dupe()))
+        .collect();
+
+    let ty_enum_type = Ty::user(TyUser::new(
+        format!("enum[{name}]"),
+        TyStarlarkValue::new::<EnumType>(),
+        TypeInstanceId::from_identity(StarlarkTypeIdDomain::EnumTypeOfType, &id),
+        TyUserParams {
+            fields: fields_map,
+            index: Some(TyUserIndex {
+                index: Ty::int(),
+                result: ty_enum_value.dupe(),
+            }),
+            iter_item: Some(ty_enum_value.dupe()),
+            callable: Some(TyCallable::new(
+                ParamSpec::pos_only(
+                    [
+                        // TODO(nga): we can do better parameter type.
+                        Ty::any(),
+                    ],
+                    [],
+                ),
+                ty_enum_value.dupe(),
+            )),
+            ..TyUserParams::default()
+        },
+    )?);
+    Ok(Arc::new(TyEnumData {
+        name: name.to_owned(),
+        id,
+        ty_enum_value,
+        ty_enum_type,
+    }))
 }
 
 /// An enum type in either of its representations.
@@ -348,7 +400,7 @@ impl<'v> EnumTypeView<'v> {
     }
 }
 
-#[starlark_value(type = FUNCTION_TYPE, methods = enum_type_methods)]
+#[starlark_value(type = FUNCTION_TYPE)]
 impl<'v> StarlarkType<'v> for EnumTypeView<'v> {
     // TODO(nga): replace `Color("RED")` with `Color.RED`.
     //   https://www.internalfb.com/tasks/?t=183515013
@@ -391,7 +443,7 @@ impl<'v> StarlarkType<'v> for EnumTypeView<'v> {
     }
 
     unsafe fn iterate(this: Self, _heap: Heap<'v>) -> crate::Result<Value<'v>> {
-        Ok(this.into())
+        Ok(ValueOf::from(this).to_value())
     }
 
     unsafe fn iter_size_hint(this: Self, index: usize) -> (usize, Option<usize>) {
@@ -415,8 +467,11 @@ impl<'v> StarlarkType<'v> for EnumTypeView<'v> {
         this.as_dyn().ty_enum_data().map(|t| t.ty_enum_value.dupe())
     }
 
-    fn typechecker_ty(this: Self) -> Option<Ty> {
-        this.as_dyn().ty_enum_data().map(|t| t.ty_enum_type.dupe())
+    fn value_ty(this: Self) -> Ty {
+        match this.as_dyn().ty_enum_data() {
+            Some(t) => t.ty_enum_type.dupe(),
+            None => Self::starlark_type_repr(),
+        }
     }
 
     fn export_as(
@@ -425,6 +480,59 @@ impl<'v> StarlarkType<'v> for EnumTypeView<'v> {
         _eval: &mut Evaluator<'v, '_, '_>,
     ) -> crate::Result<()> {
         this.as_dyn().export_as(variable_name)
+    }
+
+    /// The type's page: its elements, what a value has, and how one is looked up.
+    fn documentation(this: Self) -> DocItem {
+        let this = this.as_dyn();
+        let Some(ty_enum_data) = this.ty_enum_data() else {
+            // An enum type that was never given a name is not a type to document.
+            return DocItem::Member(DocMember::Property(DocProperty {
+                docs: None,
+                typ: Self::starlark_type_repr(),
+            }));
+        };
+        let elements = this.elements().keys().map(|element| element.to_repr());
+        DocItem::Type(DocType {
+            docs: Some(DocString {
+                summary: format!("One of {}.", elements.map(|e| format!("`{e}`")).join(", ")),
+                details: None,
+                examples: None,
+            }),
+            ty: ty_enum_data.ty_enum_value.dupe(),
+            constructor: Some(DocFunction {
+                docs: None,
+                params: DocParams {
+                    pos_only: vec![DocParam {
+                        name: "value".to_owned(),
+                        docs: None,
+                        typ: Ty::any(),
+                        default_value: None,
+                    }],
+                    ..DocParams::default()
+                },
+                ret: DocReturn {
+                    docs: None,
+                    typ: ty_enum_data.ty_enum_value.dupe(),
+                },
+            }),
+            ..DocType::from_starlark_value::<EnumValue<'static>>()
+        })
+    }
+
+    #[starlark(attribute)]
+    fn r#type(this: EnumTypeView<'v>, heap: Heap<'_>) -> starlark::Result<Value<'v>> {
+        match this.as_dyn().ty_enum_data() {
+            Some(ty_enum_type) => Ok(heap.alloc(ty_enum_type.name.as_str()).to_value()),
+            None => Ok(heap.alloc(EnumValue::TYPE).to_value()),
+        }
+    }
+
+    #[starlark(method)]
+    fn values(
+        this: EnumTypeView<'v>,
+    ) -> starlark::Result<AllocList<impl Iterator<Item = Value<'v>>>> {
+        Ok(AllocList(this.as_dyn().elements().keys().copied()))
     }
 }
 
@@ -438,26 +546,10 @@ impl<'v> StarlarkValue<'v> for FrozenEnumType<'v> {
     type Type = EnumTypeView<'v>;
 }
 
-#[starlark_module]
-fn enum_type_methods(builder: &mut MethodsBuilder) {
-    #[starlark(attribute)]
-    fn r#type<'v>(this: EnumTypeView<'v>, heap: Heap<'_>) -> starlark::Result<Value<'v>> {
-        match this.as_dyn().ty_enum_data() {
-            Some(ty_enum_type) => Ok(heap.alloc(ty_enum_type.name.as_str()).to_value()),
-            None => Ok(heap.alloc(EnumValue::TYPE).to_value()),
-        }
-    }
-
-    fn values<'v>(
-        this: EnumTypeView<'v>,
-    ) -> starlark::Result<AllocList<impl Iterator<Item = Value<'v>>>> {
-        Ok(AllocList(this.as_dyn().elements().keys().copied()))
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use crate::assert;
+    use crate::assert::Assert;
 
     #[test]
     fn test_enum_type_as_type_pass() {
@@ -507,6 +599,50 @@ def g(x: Season):
     f(x)
 "#,
             r#"Expected type `Color` but got `Season`"#,
+        );
+    }
+
+    /// Two enum types that one function makes, at one call of `enum`.
+    #[test]
+    fn test_enum_types_made_at_one_call_site() {
+        assert::pass(
+            r#"
+def make(*values):
+    return enum(*values)
+
+A = make("x", "y")
+B = make("x", "z")
+
+def takes_a(x: A):
+    return x.value
+
+# The two are one type: a `B` is an `A`, and is taken where an `A` is annotated.
+assert_true(isinstance(B("z"), A))
+assert_eq("z", noop(takes_a)(B("z")))
+
+def test():
+    # To the typechecker too.
+    takes_a(B("z"))
+"#,
+        );
+    }
+
+    /// Two enum types of one name that one function makes for two modules.
+    #[test]
+    fn test_enum_types_made_at_one_call_site_for_two_modules() {
+        let mut a = Assert::new();
+        a.module("make", "def make(*values):\n    return enum(*values)\n");
+        a.module("other", "load('make', 'make')\nT = make('x', 'y')\n");
+        a.pass(
+            r#"
+load("make", "make")
+load("other", Other = "T")
+
+T = make("x", "z")
+
+# The two are one type.
+assert_true(isinstance(T("z"), Other))
+"#,
         );
     }
 

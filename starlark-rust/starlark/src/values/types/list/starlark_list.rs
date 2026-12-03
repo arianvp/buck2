@@ -45,8 +45,8 @@ use crate::values::tuple::StarlarkTuple;
 use crate::values::type_expr::Accepts;
 use crate::values::type_expr::StarlarkTypeExpr;
 use crate::values::type_expr::StarlarkTypeExprStable;
-use crate::values::type_expr::UnionPayload;
 use crate::values::type_expr::accepts;
+use crate::values::type_expr::wrong_item;
 use crate::values::typing::StarlarkNever;
 
 /// A Starlark list. `StarlarkList<'v>` is the type `list`, and `StarlarkList<'v, T>` is
@@ -125,6 +125,16 @@ impl<'v, T: StarlarkTypeExpr<'v>> StarlarkTypeExpr<'v> for StarlarkList<'v, T> {
         let repr = ListRepr::of_value(value)?;
         Self::items_are_of_the_type(repr).then_some(StarlarkList::of_repr(repr))
     }
+
+    fn has_key(value: Value<'v>) -> bool {
+        ListRepr::of_value(value).is_some()
+    }
+
+    #[cold]
+    fn mismatch(value: Value<'v>) -> (Ty, Option<String>) {
+        let why = ListRepr::of_value(value).and_then(|repr| wrong_item::<T>(repr.content()));
+        (Self::starlark_type_repr(), why)
+    }
 }
 
 /// Every value is a `typing.Any`, so no change to the list's items can invalidate the check.
@@ -140,19 +150,10 @@ impl<'v, T: StarlarkTypeExpr<'v>> UnpackValue<'v> for StarlarkList<'v, T> {
     }
 }
 
-impl<'v, T: StarlarkTypeExpr<'v>> UnionPayload<'v> for StarlarkList<'v, T> {
-    type Expr = Self;
-
+impl<'v, T: StarlarkTypeExpr<'v>> From<StarlarkList<'v, T>> for ValueOf<'v, StarlarkList<'v, T>> {
     #[inline]
-    fn from_value(value: Value<'v>) -> Option<Self> {
-        Self::get(value)
-    }
-}
-
-impl<'v, T> From<StarlarkList<'v, T>> for Value<'v> {
-    #[inline]
-    fn from(list: StarlarkList<'v, T>) -> Value<'v> {
-        list.repr.to_value()
+    fn from(list: StarlarkList<'v, T>) -> Self {
+        list.handle()
     }
 }
 
@@ -251,8 +252,12 @@ impl<'v, T> StarlarkList<'v, T> {
     }
 
     /// The list's storage, to change it: an error if the list is frozen or being iterated.
+    ///
+    /// The error is an `anyhow::Error` so that each method reports it under the kind it always
+    /// has: a method that returns an `anyhow::Result` as a native error, one that returns the
+    /// crate's as any other. buck2 names the kind in the category of an error.
     #[inline]
-    pub(crate) fn mutable(self) -> crate::Result<&'v ListData<'v>> {
+    pub(crate) fn mutable(self) -> anyhow::Result<&'v ListData<'v>> {
         match self.repr {
             ListRepr::Unfrozen(list) => {
                 let list = &list.as_ref().0;
@@ -344,8 +349,8 @@ impl<'v, T: StarlarkTypeExpr<'v> + EmptyListType> ValueOf<'v, T> {
 
 #[cold]
 #[inline(never)]
-fn cannot_mutate_frozen() -> crate::Error {
-    crate::Error::new_other(ValueError::CannotMutateImmutableValue)
+fn cannot_mutate_frozen() -> anyhow::Error {
+    ValueError::CannotMutateImmutableValue.into()
 }
 
 impl<'v, T> Debug for StarlarkList<'v, T> {
@@ -454,6 +459,10 @@ impl<'v, T: StarlarkTypeExpr<'v>> ValueOf<'v, StarlarkList<'v, T>> {
     }
 }
 
+impl<'v, T: StarlarkTypeExpr<'v>> crate::values::type_expr::Keyed<'v> for StarlarkList<'v, T> {
+    type Key = StarlarkList<'v>;
+}
+
 #[cfg(test)]
 mod tests {
     use crate::values::Heap;
@@ -492,7 +501,7 @@ mod tests {
     fn test_the_list_type_and_a_list_of_anything_are_one() {
         assert_eq!(
             <StarlarkList as StarlarkTypeExpr>::starlark_type_repr(),
-            <StarlarkList as crate::values::StarlarkType>::get_type_starlark_repr(),
+            crate::typing::Ty::any_list(),
         );
         Heap::temp(|heap| {
             let list = heap.alloc(AllocList(["a"])).to_value();

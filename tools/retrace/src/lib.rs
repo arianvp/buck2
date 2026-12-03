@@ -16,6 +16,8 @@
 pub mod activity;
 pub mod analyses;
 pub mod blast;
+pub mod build_id;
+pub mod command_line;
 pub mod command_profile;
 pub mod config;
 pub mod dag;
@@ -34,6 +36,7 @@ pub mod lanes;
 mod parallelism;
 pub mod parse;
 pub mod quality;
+pub mod remote;
 pub mod sim;
 pub mod transfer;
 pub mod types;

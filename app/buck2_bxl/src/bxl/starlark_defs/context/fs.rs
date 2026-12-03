@@ -32,13 +32,12 @@ use derive_more::Display;
 use dice::DiceComputations;
 use futures::FutureExt;
 use starlark::any::ProvidesStaticType;
-use starlark::environment::MethodsBuilder;
 use starlark::eval::Evaluator;
-use starlark::starlark_module;
 use starlark::values::NoSerialize;
 use starlark::values::StarlarkValue;
 use starlark::values::StringValue;
 use starlark::values::Trace;
+use starlark::values::TypeOf;
 use starlark::values::ValueOf;
 use starlark::values::ValueTyped;
 use starlark::values::none::NoneOr;
@@ -85,58 +84,10 @@ impl<'v> BxlFilesystem<'v> {
     }
 }
 
-#[starlark_value(type = "bxl.Filesystem", no_freeze, methods = fs_operations)]
-impl<'v> StarlarkValue<'v> for BxlFilesystem<'v> {}
-
-#[derive(Debug, buck2_error::Error)]
-#[buck2(tag = Input)]
-pub(crate) enum BxlFilesystemError {
-    #[error("Inferred package path `{0}` is not a valid package within the given file path `{1}`")]
-    PackageMismatch(PackageLabel, CellPath),
-    #[error("Expected a single target hint, not an iterable: `{0}`")]
-    MultipleTargetHintsNotSupported(String),
-}
-
-impl<'v> BxlFilesystem<'v> {
-    /// Returns the absolute path for a FileExpr.
-    fn resolve(
-        &'v self,
-        expr: FileExpr<'v>,
-        eval: &mut Evaluator<'v, '_, '_>,
-    ) -> buck2_error::Result<AbsNormPathBuf> {
-        let project_rel_path = self.project_relative_path(expr, eval)?;
-        Ok(self.project_fs().resolve(&project_rel_path))
-    }
-
-    /// Returns the project relative path for a cellpath.
-    fn project_relative_path(
-        &'v self,
-        expr: FileExpr<'v>,
-        eval: &mut Evaluator<'v, '_, '_>,
-    ) -> buck2_error::Result<ProjectRelativePathBuf> {
-        let cell_path = self.ctx.via_dice(eval, |ctx| {
-            ctx.via(|dice| async { expr.get(dice, self.cell()?).await }.boxed_local())
-        })?;
-        self.artifact_fs().resolve_cell_path(cell_path)
-    }
-}
-
-/// Whether something is at the path. A symlink is something; what is behind one is not looked
-/// at, so `exists("link/x")` is false whatever `link` points to.
-async fn try_exists(ctx: &mut DiceComputations<'_>, path: CellPath) -> buck2_error::Result<bool> {
-    Ok(
-        match DiceFileComputations::read_path_metadata_if_exists(ctx, path).await? {
-            None => false,
-            Some(RawPathMetadata::Symlink { at, .. }) => at == path,
-            Some(_) => true,
-        },
-    )
-}
-
 /// Provides some basic tracked filesystem access for bxl functions so that they can meaningfully
 /// detect simple properties of artifacts, and source directories.
-#[starlark_module]
-fn fs_operations(builder: &mut MethodsBuilder) {
+#[starlark_value(type = "bxl.Filesystem", no_freeze)]
+impl<'v> StarlarkValue<'v> for BxlFilesystem<'v> {
     /// Check if a path exists on disk, taking advantage of Buck's cached filesystem.
     /// Takes in a literal, a source artifact (via `artifact`), or a `file_node`.
     /// A symlink exists; what it points to is not consulted, so a path through a
@@ -147,7 +98,8 @@ fn fs_operations(builder: &mut MethodsBuilder) {
     /// def _impl_exists(ctx):
     ///     ctx.output.print(ctx.fs.exists("bin"))
     /// ```
-    fn exists<'v>(
+    #[starlark(method)]
+    fn exists(
         this: &'v BxlFilesystem<'v>,
         expr: FileExpr<'v>,
         eval: &mut Evaluator<'v, '_, '_>,
@@ -179,7 +131,8 @@ fn fs_operations(builder: &mut MethodsBuilder) {
     ///     for result in list_results:
     ///         ctx.output.print(result)
     /// ```
-    fn list<'v>(
+    #[starlark(method)]
+    fn list(
         this: &'v BxlFilesystem<'v>,
         expr: FileExpr<'v>,
         #[starlark(require = named, default = false)] dirs_only: bool,
@@ -218,7 +171,8 @@ fn fs_operations(builder: &mut MethodsBuilder) {
     /// def _impl_is_dir(ctx):
     ///     ctx.output.print(ctx.fs.is_dir("bin"))
     /// ```
-    fn is_dir<'v>(
+    #[starlark(method)]
+    fn is_dir(
         this: &'v BxlFilesystem<'v>,
         expr: FileExpr<'v>,
         eval: &mut Evaluator<'v, '_, '_>,
@@ -234,7 +188,8 @@ fn fs_operations(builder: &mut MethodsBuilder) {
     /// def _impl_is_file(ctx):
     ///     ctx.output.print(ctx.fs.is_dir("bin"))
     /// ```
-    fn is_file<'v>(
+    #[starlark(method)]
+    fn is_file(
         this: &'v BxlFilesystem<'v>,
         expr: FileExpr<'v>,
         eval: &mut Evaluator<'v, '_, '_>,
@@ -249,7 +204,8 @@ fn fs_operations(builder: &mut MethodsBuilder) {
     /// def project_rel_path(ctx):
     ///     ctx.output.print(ctx.fs.project_rel_path("bin"))
     /// ```
-    fn project_rel_path<'v>(
+    #[starlark(method)]
+    fn project_rel_path(
         this: &'v BxlFilesystem<'v>,
         expr: FileExpr<'v>,
         eval: &mut Evaluator<'v, '_, '_>,
@@ -268,7 +224,8 @@ fn fs_operations(builder: &mut MethodsBuilder) {
     /// def _impl_abs_path_unsafe(ctx):
     ///     ctx.output.print(ctx.fs.abs_path_unsafe("bin"))
     /// ```
-    fn abs_path_unsafe<'v>(
+    #[starlark(method)]
+    fn abs_path_unsafe(
         this: &'v BxlFilesystem<'v>,
         expr: FileExpr<'v>,
         eval: &mut Evaluator<'v, '_, '_>,
@@ -280,10 +237,13 @@ fn fs_operations(builder: &mut MethodsBuilder) {
     /// Returns the source artifact for a path and an optional target hint (unconfigured target label or node)
     /// which points to the owning package. If no target hint is given, the nearest package will be used to
     /// guess the desired artifact. The path should be either an absolute path, or a project relative path.
-    fn source<'v>(
+    #[starlark(method)]
+    fn source(
         this: &'v BxlFilesystem<'v>,
         expr: FileExpr<'v>,
-        #[starlark(default = NoneType)] target_hint: NoneOr<ValueOf<'v, TargetListExprArg<'v>>>,
+        #[starlark(default = NoneType)] target_hint: NoneOr<
+            ValueOf<'v, TypeOf<'v, TargetListExprArg<'v>>>,
+        >,
         eval: &mut Evaluator<'v, '_, '_>,
     ) -> starlark::Result<ValueOf<'v, StarlarkArtifactView<'v>>> {
         let buck_path = this.ctx.via_dice(eval, |dice| {
@@ -302,7 +262,7 @@ fn fs_operations(builder: &mut MethodsBuilder) {
                         }
                         NoneOr::Other(target_hint) => {
                             let target_expr = TargetListExpr::<'v, TargetNode>::unpack(
-                                target_hint.try_get()?,
+                                target_hint.convert()?,
                                 &this.ctx,
                                 dice,
                             )
@@ -348,4 +308,49 @@ fn fs_operations(builder: &mut MethodsBuilder) {
             .heap()
             .alloc(StarlarkArtifact::new(SourceArtifact::new(buck_path).into())))
     }
+}
+
+#[derive(Debug, buck2_error::Error)]
+#[buck2(tag = Input)]
+pub(crate) enum BxlFilesystemError {
+    #[error("Inferred package path `{0}` is not a valid package within the given file path `{1}`")]
+    PackageMismatch(PackageLabel, CellPath),
+    #[error("Expected a single target hint, not an iterable: `{0}`")]
+    MultipleTargetHintsNotSupported(String),
+}
+
+impl<'v> BxlFilesystem<'v> {
+    /// Returns the absolute path for a FileExpr.
+    fn resolve(
+        &'v self,
+        expr: FileExpr<'v>,
+        eval: &mut Evaluator<'v, '_, '_>,
+    ) -> buck2_error::Result<AbsNormPathBuf> {
+        let project_rel_path = self.project_relative_path(expr, eval)?;
+        Ok(self.project_fs().resolve(&project_rel_path))
+    }
+
+    /// Returns the project relative path for a cellpath.
+    fn project_relative_path(
+        &'v self,
+        expr: FileExpr<'v>,
+        eval: &mut Evaluator<'v, '_, '_>,
+    ) -> buck2_error::Result<ProjectRelativePathBuf> {
+        let cell_path = self.ctx.via_dice(eval, |ctx| {
+            ctx.via(|dice| async { expr.get(dice, self.cell()?).await }.boxed_local())
+        })?;
+        self.artifact_fs().resolve_cell_path(cell_path)
+    }
+}
+
+/// Whether something is at the path. A symlink is something; what is behind one is not looked
+/// at, so `exists("link/x")` is false whatever `link` points to.
+async fn try_exists(ctx: &mut DiceComputations<'_>, path: CellPath) -> buck2_error::Result<bool> {
+    Ok(
+        match DiceFileComputations::read_path_metadata_if_exists(ctx, path).await? {
+            None => false,
+            Some(RawPathMetadata::Symlink { at, .. }) => at == path,
+            Some(_) => true,
+        },
+    )
 }

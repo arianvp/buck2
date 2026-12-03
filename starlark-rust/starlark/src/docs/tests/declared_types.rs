@@ -79,7 +79,7 @@ starlark_recursive_type! {
     /// What a scale takes: something that can be weighed, or a list of these.
     StarlarkLoad<'v>;
     name "Load";
-    is Either<StarlarkWeighable, StarlarkList<'v, StarlarkLoad>>;
+    is Either<StarlarkList<'v, StarlarkLoad>, StarlarkWeighable>;
 }
 
 impl Weighs for StarlarkStr {
@@ -159,10 +159,10 @@ impl Weighs for Parcel {
 
 #[starlark_value(type = "parcel")]
 impl<'v> StarlarkValue<'v> for Parcel {
-    fn get_type_starlark_repr() -> Ty {
+    fn starlark_type_repr() -> Ty {
         static TY: OnceLock<Ty> = OnceLock::new();
         TY.get_or_init(|| {
-            Ty::custom(
+            Ty::user(
                 TyUser::new(
                     "Parcel".to_owned(),
                     TyStarlarkValue::new::<Parcel>(),

@@ -64,6 +64,33 @@ fn usage_error() -> ! {
     std::process::exit(2);
 }
 
+/// Whether a bare `retrace` opens the window instead of printing usage: someone is at a terminal,
+/// with a display to put the window on. Scripts and pipes still get the usage error.
+fn can_open_window() -> bool {
+    use std::io::IsTerminal;
+    let at_terminal = std::io::stdout().is_terminal() && std::io::stderr().is_terminal();
+    let has_display = if cfg!(target_os = "macos") {
+        // a window opened from an SSH session would appear on the remote screen, if anywhere
+        std::env::var_os("SSH_CONNECTION").is_none()
+    } else if cfg!(windows) {
+        true
+    } else {
+        std::env::var_os("DISPLAY").is_some() || std::env::var_os("WAYLAND_DISPLAY").is_some()
+    };
+    at_terminal && has_display
+}
+
+/// A bare `retrace` at a terminal: the window, offering the checkout's recent commands.
+fn open_empty_window() -> ! {
+    if let Err(e) =
+        retrace::gui::run_request(None, None, &parse::LoadOpts::default(), None, None, false)
+    {
+        eprintln!("retrace: {e:#}");
+        usage_error();
+    }
+    std::process::exit(0);
+}
+
 /// `retrace ingest …`: headless export, converter-style status lines
 /// on stdout.
 fn ingest_main(args: &[String]) -> ! {
@@ -234,6 +261,10 @@ fn main() {
         print_help(false, true);
         std::process::exit(0);
     }
+    if args.iter().any(|a| a == "--version" || a == "-V") {
+        println!("retrace {}", retrace::build_id::identify());
+        std::process::exit(0);
+    }
     // The binary is the only caller: tests and the snapshot suite read
     // the built-in palette, so a developer's config file cannot move a
     // baseline render.
@@ -249,6 +280,7 @@ fn main() {
     let path = match validate_args(&args, &retrace::help::known_flags()) {
         Some(p) => p.clone(),
         None if args.iter().any(|a| a == "--last") => String::new(),
+        None if args.is_empty() && can_open_window() => open_empty_window(),
         None => usage_error(),
     };
     // A positional that names a log (or a build id, or --last) gets
@@ -435,7 +467,7 @@ fn main() {
             None => retrace::gui::open::Request::Trace(path.into()),
         };
         if let Err(e) = retrace::gui::run_request(
-            request,
+            Some(request),
             run_sel,
             &opts,
             graph_path,
@@ -449,15 +481,29 @@ fn main() {
 
     // Headless output remains synchronous. The GUI sends the unresolved
     // request to its cancellable loader before doing any conversion or I/O.
-    let path = match ingest_source {
+    // `_viewing` holds the command in the local cache until this process is done with it.
+    let (path, _viewing) = match ingest_source {
         Some(source) => {
             let out = run_ingest(&source, &args, &retrace::ingest::default_out_dir(), true);
             for line in &out.status_lines {
                 eprintln!("{line}");
             }
-            out.trace_path.to_string_lossy().into_owned()
+            if let Some(limit) = config::cache_limit()
+                && let Some(removed) = retrace::ingest::store::keep_under(limit, &out.trace_path)
+            {
+                eprintln!(
+                    "retrace: {}",
+                    retrace::ingest::store::trimmed_note(removed, limit)
+                );
+            }
+            // the conversion took the hold before it let go of its own lock
+            (out.trace_path.to_string_lossy().into_owned(), out.viewing)
         }
-        None => path,
+        // a trace of the local cache that is opened by its path is held too
+        None => {
+            let viewing = retrace::ingest::store::Viewing::of_trace(std::path::Path::new(&path));
+            (path, viewing)
+        }
     };
 
     let mut tr = match parse::parse_opts(&path, &opts) {

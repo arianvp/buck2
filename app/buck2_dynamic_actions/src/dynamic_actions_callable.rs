@@ -19,12 +19,10 @@ use buck2_error::BuckErrorContext;
 use buck2_hash::BuckMutInsertionMap;
 use dupe::Dupe;
 use starlark::any::ProvidesStaticType;
-use starlark::environment::MethodsBuilder;
 use starlark::eval::Arguments;
 use starlark::eval::Evaluator;
 use starlark::eval::ParametersSpec;
 use starlark::eval::ParametersSpecParam;
-use starlark::starlark_module;
 use starlark::typing::ParamIsRequired;
 use starlark::typing::ParamSpec;
 use starlark::typing::Ty;
@@ -42,6 +40,7 @@ use starlark::values::StarlarkTypeExpr;
 use starlark::values::StarlarkValue;
 use starlark::values::Trace;
 use starlark::values::Value;
+use starlark::values::ValueOf;
 use starlark::values::ValueTyped;
 use starlark::values::list::StarlarkList;
 use starlark::values::starlark_value;
@@ -109,8 +108,10 @@ enum DynamicActionCallableError {
 )]
 pub struct DynamicActionsCallable<'v> {
     pub self_ty: Ty,
-    pub implementation:
-        StarlarkCallable<'v, DynamicActionsCallbackParamSpec, DynamicActionsCallbackReturnType>,
+    pub implementation: ValueOf<
+        'v,
+        StarlarkCallable<DynamicActionsCallbackParamSpec, DynamicActionsCallbackReturnType>,
+    >,
     pub attrs: BuckMutInsertionMap<String, DynamicAttrType<'v>>,
     pub name: OnceCell<String>,
 }
@@ -127,8 +128,10 @@ pub struct DynamicActionsCallable<'v> {
 pub struct FrozenStarlarkDynamicActionsCallable<'v> {
     #[starlark_pagable(pagable)]
     pub self_ty: Ty,
-    pub implementation:
-        StarlarkCallable<'v, DynamicActionsCallbackParamSpec, DynamicActionsCallbackReturnType>,
+    pub implementation: ValueOf<
+        'v,
+        StarlarkCallable<DynamicActionsCallbackParamSpec, DynamicActionsCallbackReturnType>,
+    >,
     pub attrs: BuckMutInsertionMap<String, DynamicAttrType<'v>>,
     name: String,
     signature: ParametersSpec<Value<'v>>,
@@ -141,7 +144,35 @@ pub enum DynamicActionsCallableView<'v> {
     Unfrozen(ValueTyped<'v, DynamicActionsCallable<'v>>),
 }
 
-#[starlark_value(type = "DynamicActionCallable", methods = dynamic_action_callable_methods)]
+/// A factory function that creates `DynamicActions` instances.
+///
+/// `DynamicActionsCallable` is returned by calling `dynamic_actions()` with an implementation
+/// function and attribute definitions. When invoked with concrete artifact values, it produces
+/// a `DynamicActions` instance ready to be executed by `ctx.actions.dynamic_output_new()`.
+///
+/// This type must be assigned to a global variable before it can be called
+///
+/// # Usage
+///
+/// ```python
+/// # Create a DynamicActionsCallable
+/// _my_action = dynamic_actions(
+///     impl = _my_impl,
+///     attrs = {
+///         "config": dynattrs.artifact_value(),
+///         "out": dynattrs.output(),
+///     },
+/// )
+///
+/// # Later, call it with concrete values to create a DynamicActions
+/// dynamic_action = _my_action(
+///     config = config_file,
+///     out = output.as_output(),
+/// )
+/// ```
+///
+/// See `dynamic_actions()` and `ctx.actions.dynamic_output_new()` for complete workflow.
+#[starlark_value(type = "DynamicActionCallable")]
 impl<'v> StarlarkType<'v> for DynamicActionsCallableView<'v> {
     fn export_as(
         this: Self,
@@ -191,14 +222,12 @@ impl<'v> StarlarkType<'v> for DynamicActionsCallableView<'v> {
             .to_value())
     }
 
-    fn typechecker_ty(this: Self) -> Option<Ty> {
+    fn value_ty(this: Self) -> Ty {
         match this {
-            DynamicActionsCallableView::Frozen(this) => Some(this.self_ty.dupe()),
-            DynamicActionsCallableView::Unfrozen(this) => Some(this.self_ty.dupe()),
+            DynamicActionsCallableView::Frozen(this) => this.self_ty.dupe(),
+            DynamicActionsCallableView::Unfrozen(this) => this.self_ty.dupe(),
         }
     }
-
-    // used for docs of `DynamicActionCallable`
 }
 
 #[starlark_value]
@@ -206,7 +235,7 @@ impl<'v> StarlarkValue<'v> for DynamicActionsCallable<'v> {
     type Type = DynamicActionsCallableView<'v>;
 }
 
-#[starlark_value(frozen_vtable)]
+#[starlark_value(alloc = frozen)]
 impl<'v> StarlarkValue<'v> for FrozenStarlarkDynamicActionsCallable<'v> {
     type Type = DynamicActionsCallableView<'v>;
 }
@@ -244,34 +273,3 @@ impl<'v> Freeze<'v> for DynamicActionsCallable<'v> {
         })
     }
 }
-
-/// A factory function that creates `DynamicActions` instances.
-///
-/// `DynamicActionsCallable` is returned by calling `dynamic_actions()` with an implementation
-/// function and attribute definitions. When invoked with concrete artifact values, it produces
-/// a `DynamicActions` instance ready to be executed by `ctx.actions.dynamic_output_new()`.
-///
-/// This type must be assigned to a global variable before it can be called
-///
-/// # Usage
-///
-/// ```python
-/// # Create a DynamicActionsCallable
-/// _my_action = dynamic_actions(
-///     impl = _my_impl,
-///     attrs = {
-///         "config": dynattrs.artifact_value(),
-///         "out": dynattrs.output(),
-///     },
-/// )
-///
-/// # Later, call it with concrete values to create a DynamicActions
-/// dynamic_action = _my_action(
-///     config = config_file,
-///     out = output.as_output(),
-/// )
-/// ```
-///
-/// See `dynamic_actions()` and `ctx.actions.dynamic_output_new()` for complete workflow.
-#[starlark_module]
-fn dynamic_action_callable_methods(builder: &mut MethodsBuilder) {}
