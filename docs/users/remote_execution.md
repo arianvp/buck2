@@ -62,6 +62,11 @@ action-cache update support, SplitBlob/SpliceBlob support, execution priority
 ranges, and CAS upload limits in the daemon logs. If the server advertises
 `max_cas_blob_size_bytes`, Buck2 rejects larger CAS uploads locally instead of
 waiting for the server to return an upload error.
+Buck2 also validates the server's advertised RE API version range and fails
+connection setup if there is no compatible version overlap. When the server does
+not advertise enabled remote execution, or when a nonzero execution priority is
+outside the advertised supported ranges, Buck2 rejects the `Execute` request
+locally.
 
 ## RE platform configuration
 
