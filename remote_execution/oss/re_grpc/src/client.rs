@@ -13,7 +13,9 @@ use std::collections::HashSet;
 use std::env::VarError;
 use std::io;
 use std::io::Cursor;
+use std::io::SeekFrom;
 use std::num::NonZeroUsize;
+use std::path::PathBuf;
 use std::pin::Pin;
 use std::sync::Arc;
 use std::sync::LazyLock;
@@ -87,6 +89,7 @@ use tokio::fs::OpenOptions;
 use tokio::io::AsyncBufRead;
 use tokio::io::AsyncRead;
 use tokio::io::AsyncReadExt;
+use tokio::io::AsyncSeekExt;
 use tokio::io::AsyncWriteExt;
 use tokio::io::BufReader;
 use tokio_stream::wrappers::ReceiverStream;
@@ -114,10 +117,13 @@ use crate::request::*;
 use crate::response::*;
 
 const DEFAULT_MAX_TOTAL_BATCH_SIZE: usize = 4 * 1000 * 1000;
+const DEFAULT_REMOTE_CACHE_COMPRESSION_THRESHOLD: usize = 100;
 const DEFAULT_RETRIES: usize = 5;
 const GRPC_RETRY_INITIAL_DELAY_MILLIS: u64 = 100;
 const DEFAULT_RETRY_MAX_DELAY_MILLIS: u64 = 5000;
 const GRPC_RETRY_JITTER: f64 = 0.1;
+const DEFAULT_GRPC_REQUEST_TIMEOUT_SECS: u64 = 60;
+const DEFAULT_BYTESTREAM_PROGRESS_TIMEOUT_SECS: u64 = 60;
 
 /// How long a cache that is not the engine has to give its capabilities when connecting.
 const CACHE_CAPABILITIES_TIMEOUT: Duration = Duration::from_secs(5);
@@ -311,16 +317,128 @@ fn validate_upload_blob(
     Ok(())
 }
 
+#[derive(Clone, PartialEq, ::prost::Message)]
+struct RetryInfoDetail {
+    #[prost(message, optional, tag = "1")]
+    retry_delay: Option<::prost_types::Duration>,
+}
+
+#[derive(Clone, PartialEq, ::prost::Message)]
+struct PreconditionFailureDetail {
+    #[prost(message, repeated, tag = "1")]
+    violations: Vec<PreconditionFailureViolation>,
+}
+
+#[derive(Clone, PartialEq, ::prost::Message)]
+struct PreconditionFailureViolation {
+    #[prost(string, tag = "1")]
+    r#type: String,
+    #[prost(string, tag = "2")]
+    subject: String,
+    #[prost(string, tag = "3")]
+    description: String,
+}
+
+const RETRY_INFO_TYPE_URL: &str = "type.googleapis.com/google.rpc.RetryInfo";
+const PRECONDITION_FAILURE_TYPE_URL: &str = "type.googleapis.com/google.rpc.PreconditionFailure";
+
 fn check_status(status: Status) -> Result<(), REClientError> {
     if status.code == 0 {
         return Ok(());
     }
 
-    Err(REClientError {
-        code: TCode(status.code),
-        message: status.message,
-        group: TCodeReasonGroup::UNKNOWN,
+    Err(re_client_error_from_rpc_status(&status))
+}
+
+fn grpc_duration_to_duration(duration: &::prost_types::Duration) -> Option<Duration> {
+    if duration.seconds < 0 || duration.nanos < 0 {
+        return None;
+    }
+
+    Some(Duration::new(
+        u64::try_from(duration.seconds).ok()?,
+        u32::try_from(duration.nanos).ok()?,
+    ))
+}
+
+fn retry_delay_from_rpc_status(status: &Status) -> Option<Duration> {
+    status.details.iter().find_map(|detail| {
+        if detail.type_url != RETRY_INFO_TYPE_URL {
+            return None;
+        }
+
+        let retry_info = RetryInfoDetail::decode(detail.value.as_slice()).ok()?;
+        retry_info
+            .retry_delay
+            .as_ref()
+            .and_then(grpc_duration_to_duration)
     })
+}
+
+fn precondition_failures(status: &Status) -> impl Iterator<Item = PreconditionFailureDetail> + '_ {
+    status.details.iter().filter_map(|detail| {
+        if detail.type_url != PRECONDITION_FAILURE_TYPE_URL {
+            return None;
+        }
+
+        PreconditionFailureDetail::decode(detail.value.as_slice()).ok()
+    })
+}
+
+fn message_indicates_quota(message: &str) -> bool {
+    let message = message.to_ascii_lowercase();
+    message.contains("quota") || message.contains("rate limit")
+}
+
+fn group_for_rpc_status(status: &Status) -> TCodeReasonGroup {
+    if status.code == Code::ResourceExhausted as i32 && message_indicates_quota(&status.message) {
+        TCodeReasonGroup::USER_QUOTA
+    } else {
+        TCodeReasonGroup::UNKNOWN
+    }
+}
+
+fn format_rpc_status_message(status: &Status) -> String {
+    let mut details = Vec::new();
+    if let Some(retry_delay) = retry_delay_from_rpc_status(status) {
+        details.push(format!(
+            "RetryInfo(retry_delay_ms={})",
+            retry_delay.as_millis()
+        ));
+    }
+
+    for failure in precondition_failures(status) {
+        for violation in failure.violations {
+            details.push(format!(
+                "PreconditionFailure(type={}, subject={}, description={})",
+                violation.r#type, violation.subject, violation.description
+            ));
+        }
+    }
+
+    for detail in &status.details {
+        if detail.type_url != RETRY_INFO_TYPE_URL
+            && detail.type_url != PRECONDITION_FAILURE_TYPE_URL
+        {
+            details.push(format!("detail_type={}", detail.type_url));
+        }
+    }
+
+    if details.is_empty() {
+        status.message.clone()
+    } else if status.message.is_empty() {
+        details.join("; ")
+    } else {
+        format!("{} ({})", status.message, details.join("; "))
+    }
+}
+
+fn re_client_error_from_rpc_status(status: &Status) -> REClientError {
+    REClientError {
+        code: TCode(status.code),
+        message: format_rpc_status_message(status),
+        group: group_for_rpc_status(status),
+    }
 }
 
 fn tcode_is_retryable(code: TCode) -> bool {
@@ -358,14 +476,6 @@ fn tcode_from_grpc_code(code: tonic::Code) -> TCode {
     }
 }
 
-fn re_client_error_from_tonic_status(status: &tonic::Status) -> REClientError {
-    REClientError {
-        code: tcode_from_grpc_code(status.code()),
-        message: status.message().to_owned(),
-        group: TCodeReasonGroup::UNKNOWN,
-    }
-}
-
 fn normalize_grpc_error(err: anyhow::Error) -> anyhow::Error {
     if err.downcast_ref::<REClientError>().is_some() {
         return err;
@@ -373,7 +483,12 @@ fn normalize_grpc_error(err: anyhow::Error) -> anyhow::Error {
 
     let re_client_error = err
         .downcast_ref::<tonic::Status>()
-        .map(re_client_error_from_tonic_status);
+        .map(re_client_error_from_tonic_status)
+        .or_else(|| {
+            err.downcast_ref::<io::Error>()
+                .and_then(tonic_status_from_io_error)
+                .map(re_client_error_from_tonic_status)
+        });
     match re_client_error {
         Some(re_client_error) => anyhow::Error::from(re_client_error),
         None => err,
@@ -387,10 +502,81 @@ fn error_tcode(err: &anyhow::Error) -> Option<TCode> {
             err.downcast_ref::<tonic::Status>()
                 .map(|status| tcode_from_grpc_code(status.code()))
         })
+        .or_else(|| {
+            err.downcast_ref::<io::Error>()
+                .and_then(tonic_status_from_io_error)
+                .map(|status| tcode_from_grpc_code(status.code()))
+        })
+}
+
+fn grpc_error_retry_delay(err: &anyhow::Error) -> Option<Duration> {
+    err.downcast_ref::<tonic::Status>()
+        .and_then(tonic_status_rpc_status)
+        .and_then(|status| retry_delay_from_rpc_status(&status))
+        .or_else(|| {
+            err.downcast_ref::<io::Error>()
+                .and_then(tonic_status_from_io_error)
+                .and_then(tonic_status_rpc_status)
+                .and_then(|status| retry_delay_from_rpc_status(&status))
+        })
+}
+
+fn is_transient_transport_error(err: &anyhow::Error) -> bool {
+    err.chain().any(|cause| {
+        if let Some(io_error) = cause.downcast_ref::<io::Error>() {
+            return is_transient_io_error(io_error);
+        }
+        // h2 does not expose its wrapped I/O error through source().
+        cause
+            .downcast_ref::<h2::Error>()
+            .and_then(h2::Error::get_io)
+            .is_some_and(is_transient_io_error)
+    })
+}
+
+fn is_broken_connection_error(err: &anyhow::Error) -> bool {
+    // The transport replaces a connection that a GOAWAY closed by itself.
+    if is_refused_by_server(err) {
+        return false;
+    }
+    if is_transient_transport_error(err) {
+        return true;
+    }
+
+    if err
+        .downcast_ref::<REClientError>()
+        .is_some_and(|error| error.group == TCodeReasonGroup::RE_CONNECTION)
+    {
+        return true;
+    }
+
+    if err
+        .downcast_ref::<tonic::Status>()
+        .is_some_and(tonic_status_indicates_broken_connection)
+    {
+        return true;
+    }
+
+    if let Some(io_error) = err.downcast_ref::<io::Error>() {
+        if tonic_status_from_io_error(io_error)
+            .is_some_and(tonic_status_indicates_broken_connection)
+        {
+            return true;
+        }
+    }
+
+    let message = format!("{err:#}").to_ascii_lowercase();
+    message.contains("connection reset")
+        || message.contains("connection refused")
+        || message.contains("connection closed")
+        || message.contains("broken pipe")
+        || message.contains("transport error")
 }
 
 fn is_retryable_grpc_error(err: &anyhow::Error) -> bool {
-    error_tcode(err).is_some_and(tcode_is_retryable)
+    grpc_error_retry_delay(err).is_some()
+        || error_tcode(err).is_some_and(tcode_is_retryable)
+        || is_transient_transport_error(err)
 }
 
 fn jittered_retry_delay(base_delay: Duration) -> Duration {
@@ -404,11 +590,26 @@ fn jittered_retry_delay(base_delay: Duration) -> Duration {
 async fn retry_grpc_request<T, Fut, F>(
     retries: usize,
     retry_max_delay: Duration,
-    mut request: F,
+    request: F,
 ) -> anyhow::Result<T>
 where
     Fut: Future<Output = anyhow::Result<T>>,
     F: FnMut() -> Fut,
+{
+    retry_grpc_request_with_reconnect(retries, retry_max_delay, request, || async {}).await
+}
+
+async fn retry_grpc_request_with_reconnect<T, Fut, F, RFut, R>(
+    retries: usize,
+    retry_max_delay: Duration,
+    mut request: F,
+    mut reconnect: R,
+) -> anyhow::Result<T>
+where
+    Fut: Future<Output = anyhow::Result<T>>,
+    F: FnMut() -> Fut,
+    RFut: Future<Output = ()>,
+    R: FnMut() -> RFut,
 {
     let mut retry_attempt = 0usize;
     let mut next_delay = Duration::from_millis(GRPC_RETRY_INITIAL_DELAY_MILLIS);
@@ -421,7 +622,13 @@ where
                     return Err(normalize_grpc_error(err));
                 }
 
-                let delay = jittered_retry_delay(next_delay);
+                if is_broken_connection_error(&err) {
+                    reconnect().await;
+                }
+
+                let delay = grpc_error_retry_delay(&err)
+                    .map(|delay| std::cmp::min(delay, retry_max_delay))
+                    .unwrap_or_else(|| jittered_retry_delay(next_delay));
                 tracing::debug!(
                     retry_attempt = retry_attempt + 1,
                     retries,
@@ -434,6 +641,26 @@ where
             }
         }
     }
+}
+
+async fn retry_grpc_request_with_client_reconnect<T, Fut, F>(
+    grpc_clients: Arc<GRPCClients>,
+    kind: GrpcClientKind,
+    retries: usize,
+    retry_max_delay: Duration,
+    request: F,
+) -> anyhow::Result<T>
+where
+    Fut: Future<Output = anyhow::Result<T>>,
+    F: FnMut() -> Fut,
+{
+    retry_grpc_request_with_reconnect(retries, retry_max_delay, request, || {
+        let grpc_clients = grpc_clients.clone();
+        async move {
+            grpc_clients.reconnect_after_broken_connection(kind).await;
+        }
+    })
+    .await
 }
 
 fn ttimestamp_to(ts: &TTimestamp) -> ::prost_types::Timestamp {
@@ -479,6 +706,8 @@ pub struct RECapabilities {
     /// Compressors supported by the "compressed-blobs" bytestream resources. Also used to decide
     /// whether we can request zstd-compressed `BatchReadBlobs` responses.
     supported_compressors: Vec<Compressor>,
+    /// Compressors supported for BatchUpdateBlobs inlined data.
+    supported_batch_update_compressors: Vec<Compressor>,
     /// Supported nonzero execution priority ranges.
     execution_priority_ranges: Vec<PriorityRange>,
     /// Whether the action cache accepts updates, if advertised by the server.
@@ -503,10 +732,16 @@ pub struct RERuntimeOpts {
     find_missing_blobs_batch_size: usize,
     /// Whether to request zstd-compressed `BatchReadBlobs` responses (server supports zstd).
     batch_read_zstd: bool,
+    /// Minimum blob size for remote cache compression.
+    remote_cache_compression_threshold: usize,
     /// Number of retries to apply for transient gRPC errors.
     retries: usize,
     /// Maximum delay between retry attempts.
     retry_max_delay_ms: u64,
+    /// Per-attempt timeout for unary gRPC requests.
+    grpc_request_timeout: Duration,
+    /// Maximum idle time for a ByteStream download before the stream is retried.
+    bytestream_progress_timeout: Duration,
 }
 
 #[derive(Copy, Clone, Debug, Eq, PartialEq, Hash)]
@@ -526,6 +761,14 @@ impl Compressor {
             Some(Self::Brotli)
         } else {
             None
+        }
+    }
+
+    fn as_grpc(self) -> i32 {
+        match self {
+            Self::Zstd => compressor::Value::Zstd as i32,
+            Self::Deflate => compressor::Value::Deflate as i32,
+            Self::Brotli => compressor::Value::Brotli as i32,
         }
     }
 
@@ -603,6 +846,45 @@ fn execution_enabled_from_capabilities(
     execution_capabilities.is_some_and(|capabilities| capabilities.exec_enabled)
 }
 
+fn select_preferred_compressor(compressors: &[Compressor]) -> Option<Compressor> {
+    if compressors.contains(&Compressor::Zstd) {
+        Some(Compressor::Zstd)
+    } else if compressors.contains(&Compressor::Brotli) {
+        Some(Compressor::Brotli)
+    } else if compressors.contains(&Compressor::Deflate) {
+        Some(Compressor::Deflate)
+    } else {
+        None
+    }
+}
+
+fn compression_for_blob(
+    compressor: Option<Compressor>,
+    size_in_bytes: i64,
+    threshold: usize,
+) -> Option<Compressor> {
+    let size = usize::try_from(size_in_bytes).ok()?;
+    if size == 0 || size < threshold {
+        None
+    } else {
+        compressor
+    }
+}
+
+async fn compress_data(data: Vec<u8>, compressor: Compressor) -> anyhow::Result<Vec<u8>> {
+    async fn read_all(mut reader: impl AsyncRead + Unpin) -> anyhow::Result<Vec<u8>> {
+        let mut data = Vec::new();
+        reader.read_to_end(&mut data).await?;
+        Ok(data)
+    }
+
+    match compressor {
+        Compressor::Zstd => read_all(ZstdEncoder::new(Cursor::new(data))).await,
+        Compressor::Deflate => read_all(DeflateEncoder::new(Cursor::new(data))).await,
+        Compressor::Brotli => read_all(BrotliEncoder::new(Cursor::new(data))).await,
+    }
+}
+
 pub struct REClientBuilder;
 
 impl REClientBuilder {
@@ -634,6 +916,14 @@ impl REClientBuilder {
         let retry_max_delay_ms = opts
             .retry_max_delay_ms
             .unwrap_or(DEFAULT_RETRY_MAX_DELAY_MILLIS);
+        let grpc_request_timeout = Duration::from_secs(
+            opts.grpc_request_timeout_secs
+                .unwrap_or(DEFAULT_GRPC_REQUEST_TIMEOUT_SECS),
+        );
+        let bytestream_progress_timeout = Duration::from_secs(
+            opts.bytestream_progress_timeout_secs
+                .unwrap_or(DEFAULT_BYTESTREAM_PROGRESS_TIMEOUT_SECS),
+        );
 
         let (capabilities, servers) = if opts.capabilities.unwrap_or(true) {
             // Channels for fetching capabilities are created here. Other channels are created
@@ -645,6 +935,7 @@ impl REClientBuilder {
                 max_decoding_message_size: opts.max_decoding_message_size,
                 retries,
                 retry_max_delay: Duration::from_millis(retry_max_delay_ms),
+                grpc_request_timeout,
             };
             let capabilities = server.get_capabilities(engine_address).await?;
             let servers = server
@@ -662,6 +953,7 @@ impl REClientBuilder {
                 max_total_batch_size: DEFAULT_MAX_TOTAL_BATCH_SIZE,
                 max_cas_blob_size_bytes: None,
                 supported_compressors: Vec::new(),
+                supported_batch_update_compressors: Vec::new(),
                 execution_priority_ranges: Vec::new(),
                 action_cache_update_enabled: None,
                 execution_enabled: None,
@@ -682,25 +974,13 @@ impl REClientBuilder {
             ));
         }
 
-        // Choose a ByteStream compressor
-        let bystream_compressor = if capabilities
-            .supported_compressors
-            .contains(&Compressor::Zstd)
-        {
-            Some(Compressor::Zstd)
-        } else if capabilities
-            .supported_compressors
-            .contains(&Compressor::Brotli)
-        {
-            Some(Compressor::Brotli)
-        } else if capabilities
-            .supported_compressors
-            .contains(&Compressor::Deflate)
-        {
-            Some(Compressor::Deflate)
-        } else {
-            None
-        };
+        // Choose compressors for ByteStream and inlined batch uploads.
+        let bystream_compressor = select_preferred_compressor(&capabilities.supported_compressors);
+        let batch_update_compressor =
+            select_preferred_compressor(&capabilities.supported_batch_update_compressors);
+        let remote_cache_compression_threshold = opts
+            .remote_cache_compression_threshold
+            .unwrap_or(DEFAULT_REMOTE_CACHE_COMPRESSION_THRESHOLD);
 
         tracing::info!(
             max_total_batch_size = capabilities.max_total_batch_size,
@@ -734,6 +1014,15 @@ impl REClientBuilder {
         };
         let pool = ChannelPool::new(pool_config, channel_config);
 
+        let grpc_clients = GRPCClients {
+            pool: Arc::new(pool),
+            cas_address,
+            engine_address: engine_address.clone(),
+            action_cache_address,
+            interceptor,
+            max_decoding_message_size: max_decoding_msg_size,
+        };
+
         Ok(REClient::new(
             RERuntimeOpts {
                 use_fbcode_metadata: opts.use_fbcode_metadata,
@@ -741,22 +1030,24 @@ impl REClientBuilder {
                 // NOTE: This is an arbitrary number because RBE does not return information
                 // on the TTL of the remote blob.
                 cas_ttl_secs: opts.cas_ttl_secs.unwrap_or(3 * 60 * 60),
-                find_missing_blobs_batch_size: opts.find_missing_blobs_batch_size.unwrap_or(100),
+                find_missing_blobs_batch_size: opts
+                    .find_missing_blobs_batch_size
+                    .unwrap_or(100)
+                    .max(1),
                 batch_read_zstd: capabilities
                     .supported_compressors
                     .contains(&Compressor::Zstd),
+                remote_cache_compression_threshold,
                 retries,
                 retry_max_delay_ms,
+                grpc_request_timeout,
+                bytestream_progress_timeout,
             },
+            grpc_clients,
             capabilities,
             names,
             bystream_compressor,
-            pool,
-            max_decoding_msg_size,
-            interceptor,
-            cas_address,
-            engine_address.clone(),
-            action_cache_address,
+            batch_update_compressor,
         ))
     }
 
@@ -769,6 +1060,16 @@ impl REClientBuilder {
         let supported_compressors = if let Some(cache_cap) = &resp.cache_capabilities {
             cache_cap
                 .supported_compressors
+                .iter()
+                .copied()
+                .filter_map(Compressor::from_grpc)
+                .collect()
+        } else {
+            Vec::new()
+        };
+        let supported_batch_update_compressors = if let Some(cache_cap) = &resp.cache_capabilities {
+            cache_cap
+                .supported_batch_update_compressors
                 .iter()
                 .copied()
                 .filter_map(Compressor::from_grpc)
@@ -794,6 +1095,7 @@ impl REClientBuilder {
 
         RECapabilities {
             max_total_batch_size,
+            supported_batch_update_compressors,
             max_cas_blob_size_bytes: resp.cache_capabilities.as_ref().and_then(|cache_cap| {
                 let size = cache_cap.max_cas_blob_size_bytes;
                 if size > 0 { Some(size) } else { None }
@@ -831,6 +1133,7 @@ struct ServerOfCapabilities<'a> {
     max_decoding_message_size: Option<usize>,
     retries: usize,
     retry_max_delay: Duration,
+    grpc_request_timeout: Duration,
 }
 
 impl ServerOfCapabilities<'_> {
@@ -845,7 +1148,8 @@ impl ServerOfCapabilities<'_> {
 
         retry_grpc_request(self.retries, self.retry_max_delay, || {
             let mut client = client.clone();
-            let request = self.names.get_capabilities();
+            let mut request = tonic::Request::new(self.names.get_capabilities());
+            request.set_timeout(self.grpc_request_timeout);
             async move { Ok(client.get_capabilities(request).await?.into_inner()) }
         })
         .await
@@ -946,6 +1250,93 @@ impl Interceptor for InjectHeadersInterceptor {
 
 type GrpcService = InterceptedService<PooledChannel, InjectHeadersInterceptor>;
 
+fn build_cas_client(
+    channel: PooledChannel,
+    interceptor: InjectHeadersInterceptor,
+    max_decoding_message_size: usize,
+) -> ContentAddressableStorageClient<GrpcService> {
+    ContentAddressableStorageClient::with_interceptor(channel, interceptor)
+        .max_decoding_message_size(max_decoding_message_size)
+}
+
+fn build_action_cache_client(
+    channel: PooledChannel,
+    interceptor: InjectHeadersInterceptor,
+    max_decoding_message_size: usize,
+) -> ActionCacheClient<GrpcService> {
+    ActionCacheClient::with_interceptor(channel, interceptor)
+        .max_decoding_message_size(max_decoding_message_size)
+}
+
+fn build_bytestream_client(
+    channel: PooledChannel,
+    interceptor: InjectHeadersInterceptor,
+    max_decoding_message_size: usize,
+) -> ByteStreamClient<GrpcService> {
+    ByteStreamClient::with_interceptor(channel, interceptor)
+        .max_decoding_message_size(max_decoding_message_size)
+}
+
+#[derive(Debug, Copy, Clone)]
+enum GrpcClientKind {
+    Cas,
+    ActionCache,
+    ByteStream,
+}
+
+pub struct GRPCClients {
+    pool: Arc<ChannelPool>,
+    cas_address: String,
+    engine_address: String,
+    action_cache_address: String,
+    interceptor: InjectHeadersInterceptor,
+    max_decoding_message_size: usize,
+}
+
+impl GRPCClients {
+    fn address(&self, kind: GrpcClientKind) -> &str {
+        match kind {
+            GrpcClientKind::Cas | GrpcClientKind::ByteStream => &self.cas_address,
+            GrpcClientKind::ActionCache => &self.action_cache_address,
+        }
+    }
+
+    async fn channel(&self, kind: GrpcClientKind) -> anyhow::Result<PooledChannel> {
+        self.pool.get(self.address(kind)).await
+    }
+
+    async fn cas_client(&self) -> anyhow::Result<ContentAddressableStorageClient<GrpcService>> {
+        Ok(build_cas_client(
+            self.channel(GrpcClientKind::Cas).await?,
+            self.interceptor.dupe(),
+            self.max_decoding_message_size,
+        ))
+    }
+
+    async fn action_cache_client(&self) -> anyhow::Result<ActionCacheClient<GrpcService>> {
+        Ok(build_action_cache_client(
+            self.channel(GrpcClientKind::ActionCache).await?,
+            self.interceptor.dupe(),
+            self.max_decoding_message_size,
+        ))
+    }
+
+    async fn bytestream_client(&self) -> anyhow::Result<ByteStreamClient<GrpcService>> {
+        Ok(build_bytestream_client(
+            self.channel(GrpcClientKind::ByteStream).await?,
+            self.interceptor.dupe(),
+            self.max_decoding_message_size,
+        ))
+    }
+
+    /// Replaces the pool's connections to the address `kind` uses. Calls
+    /// already running keep theirs.
+    async fn reconnect_after_broken_connection(&self, kind: GrpcClientKind) {
+        self.pool.reset(self.address(kind)).await;
+        tracing::debug!(?kind, "Reconnected gRPC client after transport failure");
+    }
+}
+
 #[derive(Debug, Copy, Clone)]
 enum DigestRemoteState {
     ExistsOnRemote,
@@ -979,19 +1370,219 @@ impl FindMissingCache {
     }
 }
 
+struct ActiveTransferState<T> {
+    sender: tokio::sync::watch::Sender<Option<Result<Arc<T>, String>>>,
+    receiver: tokio::sync::watch::Receiver<Option<Result<Arc<T>, String>>>,
+}
+
+impl<T> ActiveTransferState<T> {
+    fn new() -> Self {
+        let (sender, receiver) = tokio::sync::watch::channel(None);
+        Self { sender, receiver }
+    }
+}
+
+struct ActiveTransferRegistry<T> {
+    active: Mutex<HashMap<TDigest, Arc<ActiveTransferState<T>>>>,
+}
+
+impl<T> ActiveTransferRegistry<T> {
+    fn new() -> Self {
+        Self {
+            active: Mutex::new(HashMap::new()),
+        }
+    }
+
+    // Only coalesce work while a same-digest ByteStream transfer is active.
+    // Completed transfers are removed immediately; this is not a cache.
+    fn enter(&self, digest: TDigest) -> ActiveTransfer<'_, T> {
+        let mut active = self.active.lock().unwrap();
+        if let Some(state) = active.get(&digest) {
+            return ActiveTransfer::Follower(state.dupe());
+        }
+
+        let state = Arc::new(ActiveTransferState::new());
+        active.insert(digest.clone(), state.dupe());
+        ActiveTransfer::Leader(ActiveTransferLeader {
+            registry: self,
+            digest,
+            state,
+            completed: false,
+        })
+    }
+
+    async fn wait(state: Arc<ActiveTransferState<T>>) -> anyhow::Result<Arc<T>> {
+        let mut receiver = state.receiver.clone();
+        loop {
+            if let Some(result) = receiver.borrow().clone() {
+                return result.map_err(|err| anyhow::anyhow!(err));
+            }
+            receiver
+                .changed()
+                .await
+                .context("active transfer completed without a result")?;
+        }
+    }
+
+    fn complete(
+        &self,
+        digest: &TDigest,
+        state: &Arc<ActiveTransferState<T>>,
+        result: Result<Arc<T>, String>,
+    ) {
+        let _unused = state.sender.send(Some(result));
+        let mut active = self.active.lock().unwrap();
+        if active
+            .get(digest)
+            .is_some_and(|active_state| Arc::ptr_eq(active_state, state))
+        {
+            active.remove(digest);
+        }
+    }
+}
+
+enum ActiveTransfer<'a, T> {
+    Leader(ActiveTransferLeader<'a, T>),
+    Follower(Arc<ActiveTransferState<T>>),
+}
+
+struct ActiveTransferLeader<'a, T> {
+    registry: &'a ActiveTransferRegistry<T>,
+    digest: TDigest,
+    state: Arc<ActiveTransferState<T>>,
+    completed: bool,
+}
+
+impl<T> ActiveTransferLeader<'_, T> {
+    fn finish(mut self, result: anyhow::Result<T>) -> anyhow::Result<Arc<T>> {
+        self.completed = true;
+        match result {
+            Ok(value) => {
+                let value = Arc::new(value);
+                self.registry
+                    .complete(&self.digest, &self.state, Ok(value.dupe()));
+                Ok(value)
+            }
+            Err(err) => {
+                let err = format!("{err:#}");
+                self.registry
+                    .complete(&self.digest, &self.state, Err(err.clone()));
+                Err(anyhow::anyhow!(err))
+            }
+        }
+    }
+}
+
+impl<T> Drop for ActiveTransferLeader<'_, T> {
+    fn drop(&mut self) {
+        if !self.completed {
+            self.registry.complete(
+                &self.digest,
+                &self.state,
+                Err("active transfer was cancelled before completion".to_owned()),
+            );
+        }
+    }
+}
+
+enum ActiveDownloadResult {
+    Bytes(Vec<u8>),
+    File(PathBuf),
+}
+
+fn download_output_options(is_executable: bool) -> OpenOptions {
+    let mut opts = OpenOptions::new();
+    opts.read(true).write(true).create_new(true);
+    #[cfg(unix)]
+    {
+        if is_executable {
+            opts.mode(0o755);
+        } else {
+            opts.mode(0o644);
+        }
+    }
+    opts
+}
+
+async fn read_active_download_file(path: &PathBuf) -> anyhow::Result<Vec<u8>> {
+    let mut file = tokio::fs::File::open(path)
+        .await
+        .with_context(|| format!("Error opening active download source {}", path.display()))?;
+    let mut data = Vec::new();
+    file.read_to_end(&mut data)
+        .await
+        .with_context(|| format!("Error reading active download source {}", path.display()))?;
+    Ok(data)
+}
+
+async fn active_download_result_to_bytes(result: &ActiveDownloadResult) -> anyhow::Result<Vec<u8>> {
+    match result {
+        ActiveDownloadResult::Bytes(data) => Ok(data.clone()),
+        ActiveDownloadResult::File(path) => read_active_download_file(path).await,
+    }
+}
+
+async fn active_download_result_into_bytes(
+    result: Arc<ActiveDownloadResult>,
+) -> anyhow::Result<Vec<u8>> {
+    match Arc::try_unwrap(result) {
+        Ok(ActiveDownloadResult::Bytes(data)) => Ok(data),
+        Ok(ActiveDownloadResult::File(path)) => read_active_download_file(&path).await,
+        Err(result) => active_download_result_to_bytes(&result).await,
+    }
+}
+
+async fn write_active_download_result_to_file(
+    result: &ActiveDownloadResult,
+    output_path: &str,
+    is_executable: bool,
+) -> anyhow::Result<()> {
+    match result {
+        ActiveDownloadResult::File(source_path) if source_path == &PathBuf::from(output_path) => {
+            Ok(())
+        }
+        ActiveDownloadResult::Bytes(data) => {
+            let mut file = download_output_options(is_executable)
+                .open(output_path)
+                .await
+                .context("Error opening")?;
+            file.write_all(data)
+                .await
+                .with_context(|| format!("Error writing active download to {output_path}"))?;
+            file.flush().await.context("Error flushing")?;
+            Ok(())
+        }
+        ActiveDownloadResult::File(source_path) => {
+            let mut source = tokio::fs::File::open(source_path).await.with_context(|| {
+                format!(
+                    "Error opening active download source {}",
+                    source_path.display()
+                )
+            })?;
+            let mut file = download_output_options(is_executable)
+                .open(output_path)
+                .await
+                .context("Error opening")?;
+            tokio::io::copy(&mut source, &mut file)
+                .await
+                .with_context(|| format!("Error copying active download to {output_path}"))?;
+            file.flush().await.context("Error flushing")?;
+            Ok(())
+        }
+    }
+}
+
 pub struct REClient {
     runtime_opts: RERuntimeOpts,
-    pool: Arc<ChannelPool>,
+    grpc_clients: Arc<GRPCClients>,
     capabilities: RECapabilities,
     names: BlobNames,
     // buck2 calls find_missing for same blobs
     find_missing_cache: Mutex<FindMissingCache>,
     bystream_compressor: Option<Compressor>,
-    max_decoding_msg_size: usize,
-    interceptor: InjectHeadersInterceptor,
-    cas_address: String,
-    engine_address: String,
-    action_cache_address: String,
+    batch_update_compressor: Option<Compressor>,
+    active_uploads: ActiveTransferRegistry<()>,
+    active_downloads: ActiveTransferRegistry<ActiveDownloadResult>,
 }
 
 impl Drop for REClient {
@@ -1046,7 +1637,7 @@ impl BatchUploadReqAggregator {
 
         self.curr_request_size += size_in_bytes;
 
-        if self.curr_request_size >= self.max_msg_size {
+        if self.curr_request_size > self.max_msg_size {
             self.requests.push(std::mem::take(&mut self.curr_req));
             self.curr_request_size = size_in_bytes;
         }
@@ -1138,6 +1729,81 @@ fn is_refused_by_server(err: &anyhow::Error) -> bool {
     })
 }
 
+fn tonic_status_rpc_status(status: &tonic::Status) -> Option<Status> {
+    if status.details().is_empty() {
+        return None;
+    }
+
+    Status::decode(status.details()).ok()
+}
+
+fn tonic_status_indicates_broken_connection(status: &tonic::Status) -> bool {
+    if !matches!(
+        status.code(),
+        tonic::Code::Unavailable
+            | tonic::Code::Unknown
+            | tonic::Code::Internal
+            | tonic::Code::DeadlineExceeded
+    ) {
+        return false;
+    }
+
+    let message = status.message().to_ascii_lowercase();
+    message.contains("transport error")
+        || message.contains("connection reset")
+        || message.contains("connection refused")
+        || message.contains("connection closed")
+        || message.contains("connection error")
+        || message.contains("broken pipe")
+        || message.contains("http2")
+        || message.contains("io error")
+}
+
+fn re_client_error_from_tonic_status(status: &tonic::Status) -> REClientError {
+    let rpc_status = tonic_status_rpc_status(status);
+    let mut message = status.message().to_owned();
+    let mut group = if tonic_status_indicates_broken_connection(status) {
+        TCodeReasonGroup::RE_CONNECTION
+    } else {
+        TCodeReasonGroup::UNKNOWN
+    };
+
+    if let Some(rpc_status) = &rpc_status {
+        let rpc_group = group_for_rpc_status(rpc_status);
+        if group == TCodeReasonGroup::UNKNOWN {
+            group = rpc_group;
+        }
+        let rpc_message = format_rpc_status_message(rpc_status);
+        if !rpc_message.is_empty() {
+            message = rpc_message;
+        }
+    } else if status.code() == tonic::Code::ResourceExhausted && message_indicates_quota(&message) {
+        group = TCodeReasonGroup::USER_QUOTA;
+    }
+
+    REClientError {
+        code: tcode_from_grpc_code(status.code()),
+        message,
+        group,
+    }
+}
+
+fn tonic_status_from_io_error(error: &io::Error) -> Option<&tonic::Status> {
+    let source = error.get_ref()?;
+    if let Some(status) = source.downcast_ref::<tonic::Status>() {
+        return Some(status);
+    }
+
+    let mut current = source.source();
+    while let Some(source) = current {
+        if let Some(status) = source.downcast_ref::<tonic::Status>() {
+            return Some(status);
+        }
+        current = source.source();
+    }
+    None
+}
+
 /// Attaches an RE classification to gRPC errors, preserving the original chain
 /// and any existing `REClientError` classification.
 fn normalize_re_error(err: anyhow::Error) -> anyhow::Error {
@@ -1155,11 +1821,7 @@ fn normalize_re_error(err: anyhow::Error) -> anyhow::Error {
     }) else {
         return err;
     };
-    let re_error = REClientError {
-        code: TCode(status.code() as i32),
-        message: status.message().to_owned(),
-        group: TCodeReasonGroup::UNKNOWN,
-    };
+    let re_error = re_client_error_from_tonic_status(status);
     err.context(re_error)
 }
 
@@ -1516,20 +2178,16 @@ impl<F> ExecutionStreamState<F> {
 impl REClient {
     fn new(
         runtime_opts: RERuntimeOpts,
+        grpc_clients: GRPCClients,
         capabilities: RECapabilities,
         names: BlobNames,
         bystream_compressor: Option<Compressor>,
-        pool: ChannelPool,
-        max_decoding_msg_size: usize,
-        interceptor: InjectHeadersInterceptor,
-        cas_address: String,
-        engine_address: String,
-        action_cache_address: String,
+        batch_update_compressor: Option<Compressor>,
     ) -> Self {
         let cas_ttl_secs = runtime_opts.cas_ttl_secs;
         REClient {
             runtime_opts,
-            pool: Arc::new(pool),
+            grpc_clients: Arc::new(grpc_clients),
             capabilities,
             names,
             find_missing_cache: Mutex::new(FindMissingCache {
@@ -1538,11 +2196,9 @@ impl REClient {
                 last_check: Instant::now(),
             }),
             bystream_compressor,
-            max_decoding_msg_size,
-            interceptor,
-            cas_address,
-            engine_address,
-            action_cache_address,
+            batch_update_compressor,
+            active_uploads: ActiveTransferRegistry::new(),
+            active_downloads: ActiveTransferRegistry::new(),
         }
     }
 
@@ -1559,19 +2215,23 @@ impl REClient {
         let metadata = metadata.clone();
         async move {
             let re_request = re_request?;
-            let res = retry_grpc_request(
+            let res = retry_grpc_request_with_client_reconnect(
+                self.grpc_clients.clone(),
+                GrpcClientKind::ActionCache,
                 self.runtime_opts.retries,
                 Duration::from_millis(self.runtime_opts.retry_max_delay_ms),
                 || {
+                    let grpc_clients = self.grpc_clients.clone();
                     let metadata = metadata.clone();
                     let re_request = re_request.clone();
                     async move {
-                        let mut client = self.action_cache_client().await?;
+                        let mut client = grpc_clients.action_cache_client().await?;
                         client
-                            .get_action_result(with_re_metadata(
+                            .get_action_result(with_re_metadata_timeout(
                                 re_request,
-                                &metadata,
+                                metadata,
                                 self.runtime_opts.use_fbcode_metadata,
+                                self.runtime_opts.grpc_request_timeout,
                             ))
                             .await
                             .map_err(anyhow::Error::from)
@@ -1602,19 +2262,23 @@ impl REClient {
             let re_request = self
                 .names
                 .update_action_result(&action_digest, action_result?)?;
-            let res = retry_grpc_request(
+            let res = retry_grpc_request_with_client_reconnect(
+                self.grpc_clients.clone(),
+                GrpcClientKind::ActionCache,
                 self.runtime_opts.retries,
                 Duration::from_millis(self.runtime_opts.retry_max_delay_ms),
                 || {
+                    let grpc_clients = self.grpc_clients.clone();
                     let metadata = metadata.clone();
                     let re_request = re_request.clone();
                     async move {
-                        let mut client = self.action_cache_client().await?;
+                        let mut client = grpc_clients.action_cache_client().await?;
                         client
-                            .update_action_result(with_re_metadata(
+                            .update_action_result(with_re_metadata_timeout(
                                 re_request,
-                                &metadata,
+                                metadata,
                                 self.runtime_opts.use_fbcode_metadata,
+                                self.runtime_opts.grpc_request_timeout,
                             ))
                             .await
                             .map_err(anyhow::Error::from)
@@ -1646,9 +2310,9 @@ impl REClient {
             .as_ref()
             .map(|ep| ep.priority)
             .unwrap_or_default();
-        let pool = self.pool.dupe();
-        let interceptor = self.interceptor.dupe();
-        let engine_address = self.engine_address.clone();
+        let pool = self.grpc_clients.pool.dupe();
+        let interceptor = self.grpc_clients.interceptor.dupe();
+        let engine_address = self.grpc_clients.engine_address.clone();
         let use_fbcode_metadata = self.runtime_opts.use_fbcode_metadata;
         let request = GExecuteRequest {
             skip_cache_lookup: execute_request.skip_cache_lookup,
@@ -1725,24 +2389,31 @@ impl REClient {
                 &self.names,
                 request,
                 self.bystream_compressor,
+                self.batch_update_compressor,
                 self.capabilities.max_total_batch_size,
+                self.runtime_opts.remote_cache_compression_threshold,
                 self.runtime_opts.max_concurrent_uploads_per_action,
+                &self.active_uploads,
                 |re_request| {
                     let metadata = metadata.clone();
                     async move {
-                        retry_grpc_request(
+                        retry_grpc_request_with_client_reconnect(
+                            self.grpc_clients.clone(),
+                            GrpcClientKind::Cas,
                             self.runtime_opts.retries,
                             Duration::from_millis(self.runtime_opts.retry_max_delay_ms),
                             || {
+                                let grpc_clients = self.grpc_clients.clone();
                                 let metadata = metadata.clone();
                                 let re_request = re_request.clone();
                                 async move {
-                                    let mut cas_client = self.cas_client().await?;
+                                    let mut cas_client = grpc_clients.cas_client().await?;
                                     Ok(cas_client
-                                        .batch_update_blobs(with_re_metadata(
+                                        .batch_update_blobs(with_re_metadata_timeout(
                                             re_request,
-                                            &metadata,
+                                            metadata,
                                             self.runtime_opts.use_fbcode_metadata,
+                                            self.runtime_opts.grpc_request_timeout,
                                         ))
                                         .await?
                                         .into_inner())
@@ -1755,15 +2426,30 @@ impl REClient {
                 |segments| {
                     let metadata = metadata.clone();
                     async move {
-                        let mut bytestream_client = self.bytestream_client().await?;
-                        Ok(bytestream_client
-                            .write(with_re_metadata(
-                                segments,
-                                &metadata,
-                                self.runtime_opts.use_fbcode_metadata,
-                            ))
-                            .await?
-                            .into_inner())
+                        // The segments are streamed from the source and can't be sent again, so
+                        // the retry around the whole upload in upload_impl restarts it. Replace
+                        // a broken connection first, so the restart doesn't pick it again.
+                        let result = async {
+                            let mut bytestream_client =
+                                self.grpc_clients.bytestream_client().await?;
+                            Ok(bytestream_client
+                                .write(with_re_metadata(
+                                    segments,
+                                    &metadata,
+                                    self.runtime_opts.use_fbcode_metadata,
+                                ))
+                                .await?
+                                .into_inner())
+                        }
+                        .await;
+                        if let Err(err) = &result
+                            && is_broken_connection_error(err)
+                        {
+                            self.grpc_clients
+                                .reconnect_after_broken_connection(GrpcClientKind::ByteStream)
+                                .await;
+                        }
+                        result
                     }
                 },
             )
@@ -1822,22 +2508,27 @@ impl REClient {
                 request,
                 self.bystream_compressor,
                 self.capabilities.max_total_batch_size,
+                &self.active_downloads,
                 |re_request| {
                     let metadata = metadata.clone();
                     async move {
-                        retry_grpc_request(
+                        retry_grpc_request_with_client_reconnect(
+                            self.grpc_clients.clone(),
+                            GrpcClientKind::Cas,
                             self.runtime_opts.retries,
                             Duration::from_millis(self.runtime_opts.retry_max_delay_ms),
                             || {
+                                let grpc_clients = self.grpc_clients.clone();
                                 let metadata = metadata.clone();
                                 let re_request = re_request.clone();
                                 async move {
-                                    let mut client = self.cas_client().await?;
+                                    let mut client = grpc_clients.cas_client().await?;
                                     Ok(client
-                                        .batch_read_blobs(with_re_metadata(
+                                        .batch_read_blobs(with_re_metadata_timeout(
                                             re_request,
-                                            &metadata,
+                                            metadata,
                                             self.runtime_opts.use_fbcode_metadata,
+                                            self.runtime_opts.grpc_request_timeout,
                                         ))
                                         .await?
                                         .into_inner())
@@ -1850,14 +2541,17 @@ impl REClient {
                 |read_request| {
                     let metadata = metadata.clone();
                     async move {
-                        let response = retry_grpc_request(
+                        let response = retry_grpc_request_with_client_reconnect(
+                            self.grpc_clients.clone(),
+                            GrpcClientKind::ByteStream,
                             self.runtime_opts.retries,
                             Duration::from_millis(self.runtime_opts.retry_max_delay_ms),
                             || {
+                                let grpc_clients = self.grpc_clients.clone();
                                 let metadata = metadata.clone();
                                 let read_request = read_request.clone();
                                 async move {
-                                    let mut client = self.bytestream_client().await?;
+                                    let mut client = grpc_clients.bytestream_client().await?;
                                     Ok(client
                                         .read(with_re_metadata(
                                             read_request,
@@ -1871,6 +2565,14 @@ impl REClient {
                         )
                         .await?;
                         Ok(Box::pin(response.into_stream()))
+                    }
+                },
+                || {
+                    let grpc_clients = self.grpc_clients.clone();
+                    async move {
+                        grpc_clients
+                            .reconnect_after_broken_connection(GrpcClientKind::ByteStream)
+                            .await;
                     }
                 },
             )
@@ -1933,20 +2635,24 @@ impl REClient {
                 for (digest_function, digests) in by_function {
                     tracing::debug!(num_digests = digests.len(), "FindMissingBlobs");
                     let blob_digests: Vec<_> = digests.into_iter().map(tdigest_to).collect();
-                    let resp: FindMissingBlobsResponse = retry_grpc_request(
+                    let resp: FindMissingBlobsResponse = retry_grpc_request_with_client_reconnect(
+                        self.grpc_clients.clone(),
+                        GrpcClientKind::Cas,
                         self.runtime_opts.retries,
                         Duration::from_millis(self.runtime_opts.retry_max_delay_ms),
                         || {
+                            let grpc_clients = self.grpc_clients.clone();
                             let request = self
                                 .names
                                 .find_missing_blobs(digest_function, blob_digests.clone());
                             async move {
-                                let mut cas_client = self.cas_client().await?;
+                                let mut cas_client = grpc_clients.cas_client().await?;
                                 Ok(cas_client
-                                    .find_missing_blobs(with_re_metadata(
+                                    .find_missing_blobs(with_re_metadata_timeout(
                                         request,
-                                        metadata,
+                                        metadata.clone(),
                                         self.runtime_opts.use_fbcode_metadata,
+                                        self.runtime_opts.grpc_request_timeout,
                                     ))
                                     .await?
                                     .into_inner())
@@ -2014,33 +2720,6 @@ impl REClient {
 
     pub fn get_action_cache_client(&self) -> &Self {
         self
-    }
-
-    async fn cas_client(&self) -> anyhow::Result<ContentAddressableStorageClient<GrpcService>> {
-        let channel = self.pool.get(&self.cas_address).await?;
-        Ok(
-            ContentAddressableStorageClient::new(InterceptedService::new(
-                channel,
-                self.interceptor.dupe(),
-            ))
-            .max_decoding_message_size(self.max_decoding_msg_size),
-        )
-    }
-
-    async fn bytestream_client(&self) -> anyhow::Result<ByteStreamClient<GrpcService>> {
-        let channel = self.pool.get(&self.cas_address).await?;
-        Ok(
-            ByteStreamClient::new(InterceptedService::new(channel, self.interceptor.dupe()))
-                .max_decoding_message_size(self.max_decoding_msg_size),
-        )
-    }
-
-    async fn action_cache_client(&self) -> anyhow::Result<ActionCacheClient<GrpcService>> {
-        let channel = self.pool.get(&self.action_cache_address).await?;
-        Ok(ActionCacheClient::new(InterceptedService::new(
-            channel,
-            self.interceptor.dupe(),
-        )))
     }
 
     pub fn get_metrics_client(&self) -> &Self {
@@ -2447,32 +3126,63 @@ fn convert_t_action_result2(t_action_result: &TActionResult2) -> anyhow::Result<
     Ok(action_result)
 }
 
-async fn download_impl<Byt, BytRet, Cas>(
+async fn read_with_progress_timeout(
+    reader: &mut Pin<Box<dyn AsyncRead + Unpin + Send>>,
+    buffer: &mut [u8],
+    timeout: Duration,
+) -> anyhow::Result<usize> {
+    match tokio::time::timeout(timeout, reader.read(buffer)).await {
+        Ok(result) => result.map_err(anyhow::Error::from),
+        Err(_) => Err(REClientError {
+            code: TCode::DEADLINE_EXCEEDED,
+            message: format!(
+                "ByteStream read made no progress for {}s",
+                timeout.as_secs()
+            ),
+            group: TCodeReasonGroup::RE_CONNECTION,
+        }
+        .into()),
+    }
+}
+
+async fn download_impl<Byt, BytRet, Cas, RetryFut>(
     opts: &RERuntimeOpts,
     names: &BlobNames,
     request: DownloadRequest,
     bystream_compressor: Option<Compressor>,
     max_total_batch_size: usize,
+    active_downloads: &ActiveTransferRegistry<ActiveDownloadResult>,
     cas_f: impl Fn(BatchReadBlobsRequest) -> Cas,
     bystream_fut: impl Fn(ReadRequest) -> Byt + Sync + Send + Copy,
+    bystream_retry_hook: impl Fn() -> RetryFut + Copy,
 ) -> anyhow::Result<DownloadResponse>
 where
     Byt: Future<Output = anyhow::Result<Pin<Box<BytRet>>>>,
-    BytRet: Stream<Item = Result<ReadResponse, tonic::Status>> + Send,
+    BytRet: Stream<Item = Result<ReadResponse, tonic::Status>> + Send + 'static,
     Cas: Future<Output = anyhow::Result<BatchReadBlobsResponse>>,
+    RetryFut: Future<Output = ()>,
 {
     let hash_function = |digest: &TDigest| {
         names
             .digest_function_of(digest)
             .map(DigestFunction::to_grpc)
     };
+    let retries = opts.retries;
+    let retry_max_delay = Duration::from_millis(opts.retry_max_delay_ms);
+    let bystream_progress_timeout = opts.bytestream_progress_timeout;
+    let remote_cache_compression_threshold = opts.remote_cache_compression_threshold;
 
-    let bystream_fut = |digest: TDigest| async move {
-        let resource_name = names.read_resource(bystream_compressor, &digest)?;
+    let bystream_reader = |digest: TDigest, read_offset: i64| async move {
+        let compressor = compression_for_blob(
+            bystream_compressor,
+            digest.size_in_bytes,
+            remote_cache_compression_threshold,
+        );
+        let resource_name = names.read_resource(compressor, &digest)?;
 
         bystream_fut(ReadRequest {
             resource_name: resource_name.clone(),
-            read_offset: 0,
+            read_offset,
             read_limit: 0,
         })
         .await
@@ -2481,7 +3191,8 @@ where
             let blob_reader = StreamReader::new(
                 p.map(|r| r.map(|rr| Cursor::new(rr.data)).map_err(io::Error::other)),
             );
-            let reader: Pin<Box<dyn AsyncRead + Unpin + Send>> = match bystream_compressor {
+            // Wrap the blob reader in a compression reader
+            let reader: Pin<Box<dyn AsyncRead + Unpin + Send>> = match compressor {
                 None => Pin::new(Box::new(blob_reader)),
                 Some(Compressor::Zstd) => {
                     let mut decoder = ZstdDecoder::new(blob_reader);
@@ -2530,19 +3241,21 @@ where
         let mut curr_size = 0;
         let mut curr_digests = vec![];
         for digest in digests.into_iter().map(tdigest_to) {
-            if digest.size_bytes as usize >= max_total_batch_size {
+            if digest.size_bytes as usize > max_total_batch_size {
                 // digest is too big to download in a BatchReadBlobsRequest
                 // need to use the bytstream api
                 continue;
             }
-            curr_size += digest.size_bytes;
-            if curr_size >= max_total_batch_size as i64 {
+            let would_exceed = curr_size + digest.size_bytes > max_total_batch_size as i64;
+            if !curr_digests.is_empty() && would_exceed {
                 requests.push(names.batch_read_blobs(
                     digest_function,
                     std::mem::take(&mut curr_digests),
                     acceptable_compressors.clone(),
                 ));
                 curr_size = digest.size_bytes;
+            } else {
+                curr_size += digest.size_bytes;
             }
             curr_digests.push(digest.clone());
         }
@@ -2599,12 +3312,104 @@ where
 
     let mut inlined_blobs = vec![];
     for digest in inlined_digests {
-        let data = if digest.size_in_bytes as usize >= max_total_batch_size {
-            let mut accum = vec![];
-            let mut reader = bystream_fut(digest.clone()).await?;
-            tokio::io::copy(&mut reader, &mut accum).await?;
-            validate_downloaded_blob(&digest, &accum, hash_function(&digest))?;
-            accum
+        let data = if digest.size_in_bytes as usize > max_total_batch_size {
+            match active_downloads.enter(digest.clone()) {
+                ActiveTransfer::Follower(state) => {
+                    let result = ActiveTransferRegistry::wait(state).await?;
+                    let data = active_download_result_to_bytes(&result).await?;
+                    validate_downloaded_blob(&digest, &data, hash_function(&digest))?;
+                    data
+                }
+                ActiveTransfer::Leader(leader) => {
+                    let result = async {
+                        let mut accum = vec![];
+                        let restart_from_zero = compression_for_blob(
+                            bystream_compressor,
+                            digest.size_in_bytes,
+                            remote_cache_compression_threshold,
+                        )
+                        .is_some();
+                        let mut retry_attempt = 0usize;
+                        let mut next_delay = Duration::from_millis(GRPC_RETRY_INITIAL_DELAY_MILLIS);
+                        let data = loop {
+                            if restart_from_zero {
+                                accum.clear();
+                            }
+                            let read_offset = if restart_from_zero {
+                                0
+                            } else {
+                                i64::try_from(accum.len()).with_context(|| {
+                        format!("Downloaded blob is too large to resume on this platform: {digest}")
+                    })?
+                            };
+
+                            let read_result: anyhow::Result<()> = async {
+                                let mut reader =
+                                    bystream_reader(digest.clone(), read_offset).await?;
+                                let mut buffer = vec![0u8; 64 * 1024];
+                                loop {
+                                    let read_bytes = read_with_progress_timeout(
+                                        &mut reader,
+                                        &mut buffer,
+                                        bystream_progress_timeout,
+                                    )
+                                    .await
+                                    .with_context(|| format!("Error reading chunk of: {digest}"))?;
+                                    if read_bytes == 0 {
+                                        break;
+                                    }
+                                    accum.extend_from_slice(&buffer[..read_bytes]);
+                                }
+                                anyhow::Ok(())
+                            }
+                            .await;
+
+                            match read_result {
+                                Ok(()) => {
+                                    validate_downloaded_blob(
+                                        &digest,
+                                        &accum,
+                                        hash_function(&digest),
+                                    )?;
+                                    break accum;
+                                }
+                                Err(err)
+                                    if retry_attempt < retries && is_retryable_grpc_error(&err) =>
+                                {
+                                    if is_broken_connection_error(&err) {
+                                        bystream_retry_hook().await;
+                                    }
+                                    let delay = grpc_error_retry_delay(&err)
+                                        .map(|delay| std::cmp::min(delay, retry_max_delay))
+                                        .unwrap_or_else(|| jittered_retry_delay(next_delay));
+                                    tracing::debug!(
+                                        digest = %digest,
+                                        retry_attempt = retry_attempt + 1,
+                                        retries,
+                                        read_offset,
+                                        delay_ms = delay.as_millis(),
+                                        "Retrying ByteStream read"
+                                    );
+                                    tokio::time::sleep(delay).await;
+                                    retry_attempt += 1;
+                                    next_delay = std::cmp::min(
+                                        next_delay.saturating_mul(2),
+                                        retry_max_delay,
+                                    );
+                                }
+                                Err(err) => {
+                                    return Err(normalize_re_error(err)
+                                        .context(format!("Error downloading digest `{digest}`")));
+                                }
+                            }
+                        };
+                        anyhow::Ok(data)
+                    }
+                    .await;
+                    let result = leader.finish(result.map(ActiveDownloadResult::Bytes))?;
+                    active_download_result_into_bytes(result).await?
+                }
+            }
         } else {
             get(&digest)?
         };
@@ -2616,67 +3421,151 @@ where
     }
 
     let writes = file_digests.iter().map(|req| async {
-        let mut opts = OpenOptions::new();
-        opts.read(true).write(true).create(true).truncate(true);
-        #[cfg(unix)]
-        {
-            if req.is_executable {
-                opts.mode(0o755);
-            } else {
-                opts.mode(0o644);
-            }
-        }
-
-        retry(|| async {
-            let mut file = opts
-                .open(&req.named_digest.name)
-                .await
-                .context("Error opening")?;
-
+        let fut = async {
             // If the data is small enough to be transferred in a batch
             // blob update, write it all at once to the file. Otherwise, it'll
             // be streamed in chunks as the remote responds.
-            if req.named_digest.digest.size_in_bytes < max_total_batch_size as i64 {
+            if req.named_digest.digest.size_in_bytes <= max_total_batch_size as i64 {
                 let data = get(&req.named_digest.digest)?;
-                file.write_all(&data)
-                    .await
-                    .with_context(|| format!("Error writing: {}", req.named_digest.digest))?;
-            } else {
-                let mut reader = bystream_fut(req.named_digest.digest.clone()).await?;
+                write_active_download_result_to_file(
+                    &ActiveDownloadResult::Bytes(data),
+                    &req.named_digest.name,
+                    req.is_executable,
+                )
+                .await?;
+                return anyhow::Ok(());
+            }
+            match active_downloads.enter(req.named_digest.digest.clone()) {
+                ActiveTransfer::Follower(state) => {
+                    let result = ActiveTransferRegistry::wait(state).await?;
+                    write_active_download_result_to_file(
+                        &result,
+                        &req.named_digest.name,
+                        req.is_executable,
+                    )
+                    .await?;
+                }
+                ActiveTransfer::Leader(leader) => {
+                    let result = async {
+                        let mut file = download_output_options(req.is_executable)
+                            .open(&req.named_digest.name)
+                            .await
+                            .context("Error opening")?;
+                let restart_from_zero = compression_for_blob(
+                    bystream_compressor,
+                    req.named_digest.digest.size_in_bytes,
+                    remote_cache_compression_threshold,
+                )
+                .is_some();
                 let mut hash_validators = BlobHashValidators::new(
                     &req.named_digest.digest.hash,
                     hash_function(&req.named_digest.digest),
                 )?;
                 let mut copied_bytes = 0usize;
-                let mut buffer = vec![0u8; 64 * 1024];
+                let mut retry_attempt = 0usize;
+                let mut next_delay = Duration::from_millis(GRPC_RETRY_INITIAL_DELAY_MILLIS);
                 loop {
-                    let read_bytes = reader.read(&mut buffer).await.with_context(|| {
-                        format!("Error reading chunk of: {}", req.named_digest.digest)
-                    })?;
-                    if read_bytes == 0 {
-                        break;
-                    }
-                    copied_bytes = copied_bytes.checked_add(read_bytes).with_context(|| {
-                        format!(
-                            "Downloaded blob is too large to validate on this platform: {}",
-                            req.named_digest.digest
-                        )
-                    })?;
-                    hash_validators.update(&buffer[..read_bytes]);
-                    file.write_all(&buffer[..read_bytes])
-                        .await
-                        .with_context(|| {
-                            format!("Error writing chunk of: {}", req.named_digest.digest)
+                    if restart_from_zero {
+                        copied_bytes = 0;
+                        hash_validators = BlobHashValidators::new(
+                            &req.named_digest.digest.hash,
+                            hash_function(&req.named_digest.digest),
+                        )?;
+                        file.set_len(0).await.with_context(|| {
+                            format!("Error truncating: {}", req.named_digest.digest)
                         })?;
+                        file.seek(SeekFrom::Start(0)).await.with_context(|| {
+                            format!("Error seeking: {}", req.named_digest.digest)
+                        })?;
+                    }
+
+                    let read_offset = if restart_from_zero {
+                        0
+                    } else {
+                        i64::try_from(copied_bytes).with_context(|| {
+                            format!(
+                                "Downloaded blob is too large to resume on this platform: {}",
+                                req.named_digest.digest
+                            )
+                        })?
+                    };
+
+                    let read_result: anyhow::Result<()> = async {
+                        let mut reader =
+                            bystream_reader(req.named_digest.digest.clone(), read_offset).await?;
+                        let mut buffer = vec![0u8; 64 * 1024];
+                        loop {
+                            let read_bytes = read_with_progress_timeout(
+                                &mut reader,
+                                &mut buffer,
+                                bystream_progress_timeout,
+                            )
+                            .await
+                            .with_context(|| {
+                                format!("Error reading chunk of: {}", req.named_digest.digest)
+                            })?;
+                            if read_bytes == 0 {
+                                break;
+                            }
+                            copied_bytes = copied_bytes.checked_add(read_bytes).with_context(
+                                || {
+                                    format!(
+                                        "Downloaded blob is too large to validate on this platform: {}",
+                                        req.named_digest.digest
+                                    )
+                                },
+                            )?;
+                            hash_validators.update(&buffer[..read_bytes]);
+                            file.write_all(&buffer[..read_bytes])
+                                .await
+                                .with_context(|| {
+                                    format!("Error writing chunk of: {}", req.named_digest.digest)
+                                })?;
+                        }
+                        anyhow::Ok(())
+                    }
+                    .await;
+
+                    match read_result {
+                        Ok(()) => break,
+                    Err(err) if retry_attempt < retries && is_retryable_grpc_error(&err) => {
+                        if is_broken_connection_error(&err) {
+                            bystream_retry_hook().await;
+                        }
+                        let delay = grpc_error_retry_delay(&err)
+                            .map(|delay| std::cmp::min(delay, retry_max_delay))
+                            .unwrap_or_else(|| jittered_retry_delay(next_delay));
+                        tracing::debug!(
+                            digest = %req.named_digest.digest,
+                            retry_attempt = retry_attempt + 1,
+                            retries,
+                            read_offset,
+                            delay_ms = delay.as_millis(),
+                            "Retrying ByteStream file download"
+                        );
+                        tokio::time::sleep(delay).await;
+                        retry_attempt += 1;
+                        next_delay = std::cmp::min(next_delay.saturating_mul(2), retry_max_delay);
+                    }
+                        Err(err) => {
+                            return Err(normalize_re_error(err));
+                        }
+                    }
                 }
                 validate_downloaded_blob_size(&req.named_digest.digest, copied_bytes)?;
                 hash_validators.finish(&req.named_digest.digest)?;
+                        file.flush().await.context("Error flushing")?;
+                        anyhow::Ok(ActiveDownloadResult::File(PathBuf::from(
+                            req.named_digest.name.clone(),
+                        )))
+                    }
+                    .await;
+                    leader.finish(result)?;
+                }
             }
-            file.flush().await.context("Error flushing")?;
             anyhow::Ok(())
-        })
-        .await
-        .with_context(|| {
+        };
+        fut.await.with_context(|| {
             format!(
                 "Error downloading digest `{}` to `{}`",
                 req.named_digest.digest, req.named_digest.name,
@@ -2814,12 +3703,42 @@ where
     Ok(())
 }
 
+async fn send_batch_update_blobs<Cas>(
+    request: BatchUpdateBlobsRequest,
+    cas_f: impl Fn(BatchUpdateBlobsRequest) -> Cas + Sync + Send + Copy,
+) -> anyhow::Result<Vec<String>>
+where
+    Cas: Future<Output = anyhow::Result<BatchUpdateBlobsResponse>> + Send,
+{
+    if request.requests.is_empty() {
+        return Ok(Vec::new());
+    }
+
+    let blob_hashes = request
+        .requests
+        .iter()
+        .map(|x| x.digest.as_ref().unwrap().hash.clone())
+        .collect::<Vec<String>>();
+    let requested_digests = request
+        .requests
+        .iter()
+        .map(|x| x.digest.as_ref().unwrap().clone())
+        .collect::<Vec<_>>();
+
+    let response = cas_f(request).await?;
+    validate_batch_update_blobs_response(&requested_digests, &response)?;
+    Ok(blob_hashes)
+}
+
 async fn upload_impl<Byt, Cas>(
     names: &BlobNames,
     request: UploadRequest,
     bystream_compressor: Option<Compressor>,
+    batch_update_compressor: Option<Compressor>,
     max_total_batch_size: usize,
+    remote_cache_compression_threshold: usize,
     max_concurrent_uploads: Option<usize>,
+    active_uploads: &ActiveTransferRegistry<()>,
     cas_f: impl Fn(BatchUpdateBlobsRequest) -> Cas + Sync + Send + Copy,
     bystream_fut: impl Fn(ReceiverStream<WriteRequest>) -> Byt + Sync + Send + Copy,
 ) -> anyhow::Result<UploadResponse>
@@ -2838,8 +3757,9 @@ where
     let bystream_fut = |resource_name: String,
                         size_in_bytes: i64,
                         reader: Box<dyn AsyncBufRead + Unpin + Send>,
-                        expected_digest: TDigest| async move {
-        let validator = if bystream_compressor.is_none() {
+                        expected_digest: TDigest,
+                        blob_compressor: Option<Compressor>| async move {
+        let validator = if blob_compressor.is_none() {
             let hash_function = names
                 .digest_function_of(&expected_digest)
                 .map(DigestFunction::to_grpc);
@@ -2847,7 +3767,7 @@ where
         } else {
             None
         };
-        let reader: Pin<Box<dyn AsyncRead + Unpin + Send>> = match bystream_compressor {
+        let reader: Pin<Box<dyn AsyncRead + Unpin + Send>> = match blob_compressor {
             None => Pin::new(Box::new(reader)),
             Some(Compressor::Zstd) => Pin::new(Box::new(ZstdEncoder::new(reader))),
             Some(Compressor::Deflate) => Pin::new(Box::new(DeflateEncoder::new(reader))),
@@ -2873,25 +3793,51 @@ where
         if size == 0 {
             continue;
         }
-        if size < max_total_batch_size as i64 {
+        if size <= max_total_batch_size as i64 {
             batched_blob_updates.push(BatchUploadRequest::Blob(blob));
             continue;
         }
 
-        let resource_name = names.write_resource(bystream_compressor, &blob.digest)?;
+        let blob_compressor = compression_for_blob(
+            bystream_compressor,
+            size,
+            remote_cache_compression_threshold,
+        );
+        let resource_name = names.write_resource(blob_compressor, &blob.digest)?;
         let data = prost::bytes::Bytes::from(blob.blob);
+        let digest = blob.digest;
+        let active_upload = active_uploads.enter(digest.clone());
         let fut = async move {
-            retry(|| async {
-                bystream_fut(
-                    resource_name.clone(),
-                    size,
-                    Box::new(Cursor::new(data.clone())),
-                    blob.digest.clone(),
-                )
-                .await?;
-                Ok(vec![hash.clone()])
-            })
-            .await
+            match active_upload {
+                ActiveTransfer::Leader(leader) => {
+                    let result = retry(|| async {
+                        bystream_fut(
+                            resource_name.clone(),
+                            size,
+                            Box::new(Cursor::new(data.clone())),
+                            digest.clone(),
+                            blob_compressor,
+                        )
+                        .await?;
+                        Ok(())
+                    })
+                    .await;
+                    leader.finish(result)?;
+                }
+                ActiveTransfer::Follower(state) => {
+                    if blob_compressor.is_none() {
+                        validate_upload_blob(
+                            &digest,
+                            &data,
+                            names
+                                .digest_function_of(&digest)
+                                .map(DigestFunction::to_grpc),
+                        )?;
+                    }
+                    ActiveTransferRegistry::wait(state).await?;
+                }
+            }
+            Ok(vec![hash])
         };
         upload_futures.push(Box::pin(fut));
     }
@@ -2905,28 +3851,47 @@ where
             continue;
         }
         let file_digest = file.digest.clone();
-        if size < max_total_batch_size as i64 {
+        if size <= max_total_batch_size as i64 {
             batched_blob_updates.push(BatchUploadRequest::File(file));
             continue;
         }
-        let resource_name = names.write_resource(bystream_compressor, &file.digest)?;
+        let blob_compressor = compression_for_blob(
+            bystream_compressor,
+            size,
+            remote_cache_compression_threshold,
+        );
+        let resource_name = names.write_resource(blob_compressor, &file.digest)?;
+        let active_upload = active_uploads.enter(file_digest.clone());
 
         let fut = async move {
-            retry(|| async {
-                let file = tokio::fs::File::open(&name)
-                    .await
-                    .with_context(|| format!("Opening `{name}` for reading failed"))?;
+            match active_upload {
+                ActiveTransfer::Leader(leader) => {
+                    let result = retry(|| async {
+                        let file = tokio::fs::File::open(&name)
+                            .await
+                            .with_context(|| format!("Opening `{name}` for reading failed"))?;
 
-                bystream_fut(
-                    resource_name.clone(),
-                    size,
-                    Box::new(BufReader::new(file)),
-                    file_digest.clone(),
-                )
-                .await?;
-                Ok(vec![hash.clone()])
-            })
-            .await
+                        bystream_fut(
+                            resource_name.clone(),
+                            size,
+                            Box::new(BufReader::new(file)),
+                            file_digest.clone(),
+                            blob_compressor,
+                        )
+                        .await
+                    })
+                    .await
+                    .map(|_| ());
+                    leader.finish(result)?;
+                }
+                ActiveTransfer::Follower(state) => {
+                    tokio::fs::metadata(&name)
+                        .await
+                        .with_context(|| format!("Opening `{name}` for reading failed"))?;
+                    ActiveTransferRegistry::wait(state).await?;
+                }
+            }
+            Ok(vec![hash])
         };
         upload_futures.push(Box::pin(fut));
     }
@@ -2949,22 +3914,23 @@ where
         });
     for (digest_function, batch) in batches {
         let fut = async move {
-            let mut re_request = names.batch_update_blobs(digest_function, vec![]);
+            let new_request = || names.batch_update_blobs(digest_function, vec![]);
+            let mut re_request = new_request();
+            let mut request_size = 0usize;
+            let mut blob_hashes = Vec::new();
             for blob in batch {
-                match blob {
+                let (digest, data) = match blob {
                     BatchUploadRequest::Blob(blob) => {
+                        let digest = blob.digest;
+                        let data = blob.blob;
                         validate_upload_blob(
-                            &blob.digest,
-                            &blob.blob,
+                            &digest,
+                            &data,
                             names
-                                .digest_function_of(&blob.digest)
+                                .digest_function_of(&digest)
                                 .map(DigestFunction::to_grpc),
                         )?;
-                        re_request.requests.push(Request {
-                            digest: Some(tdigest_to(&blob.digest)),
-                            data: blob.blob.clone(),
-                            compressor: compressor::Value::Identity as i32,
-                        });
+                        (digest, data)
                     }
                     BatchUploadRequest::File(file) => {
                         // These should be small files, so no need to use a buffered reader.
@@ -2980,28 +3946,39 @@ where
                                 .digest_function_of(&file.digest)
                                 .map(DigestFunction::to_grpc),
                         )?;
-
-                        re_request.requests.push(Request {
-                            digest: Some(tdigest_to(&file.digest)),
-                            data,
-                            compressor: compressor::Value::Identity as i32,
-                        });
+                        (file.digest, data)
                     }
+                };
+                let blob_compressor = compression_for_blob(
+                    batch_update_compressor,
+                    digest.size_in_bytes,
+                    remote_cache_compression_threshold,
+                );
+                let data = if let Some(compressor) = blob_compressor {
+                    compress_data(data, compressor).await.with_context(|| {
+                        format!("Failed to compress BatchUpdateBlobs request for `{digest}`")
+                    })?
+                } else {
+                    data
+                };
+                let additional_size = data.len();
+                if !re_request.requests.is_empty()
+                    && request_size + additional_size > max_total_batch_size
+                {
+                    blob_hashes.extend(send_batch_update_blobs(re_request, cas_f).await?);
+                    re_request = new_request();
+                    request_size = 0;
                 }
+                re_request.requests.push(Request {
+                    digest: Some(tdigest_to(&digest)),
+                    data,
+                    compressor: blob_compressor
+                        .map(|compressor| compressor.as_grpc())
+                        .unwrap_or(compressor::Value::Identity as i32),
+                });
+                request_size += additional_size;
             }
-            let blob_hashes = re_request
-                .requests
-                .iter()
-                .map(|x| x.digest.as_ref().unwrap().hash.clone())
-                .collect::<Vec<String>>();
-            let requested_digests = re_request
-                .requests
-                .iter()
-                .map(|x| x.digest.as_ref().unwrap().clone())
-                .collect::<Vec<_>>();
-
-            let response = cas_f(re_request).await?;
-            validate_batch_update_blobs_response(&requested_digests, &response)?;
+            blob_hashes.extend(send_batch_update_blobs(re_request, cas_f).await?);
             Ok(blob_hashes)
         };
         upload_futures.push(Box::pin(fut));
@@ -3101,6 +4078,17 @@ fn with_re_metadata<T>(
     msg
 }
 
+fn with_re_metadata_timeout<T>(
+    t: T,
+    metadata: RemoteExecutionMetadata,
+    use_fbcode_metadata: bool,
+    timeout: Duration,
+) -> tonic::Request<T> {
+    let mut request = with_re_metadata(t, &metadata, use_fbcode_metadata);
+    request.set_timeout(timeout);
+    request
+}
+
 /// Replace occurrences of $FOO in a string with the value of the env var $FOO.
 fn substitute_env_vars(s: &str) -> anyhow::Result<String> {
     substitute_env_vars_impl(s, |v| std::env::var(v))
@@ -3146,6 +4134,34 @@ mod tests {
     use re_grpc_proto::build::bazel::remote::execution::v2::batch_update_blobs_response;
 
     use super::*;
+
+    async fn upload_impl<Byt, Cas>(
+        names: &BlobNames,
+        request: UploadRequest,
+        bystream_compressor: Option<Compressor>,
+        max_total_batch_size: usize,
+        max_concurrent_uploads: Option<usize>,
+        cas_f: impl Fn(BatchUpdateBlobsRequest) -> Cas + Sync + Send + Copy,
+        bystream_fut: impl Fn(ReceiverStream<WriteRequest>) -> Byt + Sync + Send + Copy,
+    ) -> anyhow::Result<UploadResponse>
+    where
+        Cas: Future<Output = anyhow::Result<BatchUpdateBlobsResponse>> + Send,
+        Byt: Future<Output = anyhow::Result<WriteResponse>> + Send,
+    {
+        super::upload_impl(
+            names,
+            request,
+            bystream_compressor,
+            None,
+            max_total_batch_size,
+            DEFAULT_REMOTE_CACHE_COMPRESSION_THRESHOLD,
+            max_concurrent_uploads,
+            &ActiveTransferRegistry::new(),
+            cas_f,
+            bystream_fut,
+        )
+        .await
+    }
 
     const OP: &str = "operations/action-1";
 
@@ -3703,8 +4719,13 @@ mod tests {
             cas_ttl_secs: 0,
             find_missing_blobs_batch_size: 100,
             batch_read_zstd: false,
+            remote_cache_compression_threshold: DEFAULT_REMOTE_CACHE_COMPRESSION_THRESHOLD,
             retries: DEFAULT_RETRIES,
             retry_max_delay_ms: DEFAULT_RETRY_MAX_DELAY_MILLIS,
+            grpc_request_timeout: Duration::from_secs(DEFAULT_GRPC_REQUEST_TIMEOUT_SECS),
+            bytestream_progress_timeout: Duration::from_secs(
+                DEFAULT_BYTESTREAM_PROGRESS_TIMEOUT_SECS,
+            ),
         }
     }
 
@@ -4068,6 +5089,7 @@ mod tests {
             req,
             None,
             10000,
+            &ActiveTransferRegistry::new(),
             |req| {
                 let res = res.clone();
                 let digest1 = digest1.clone();
@@ -4080,6 +5102,7 @@ mod tests {
                 }
             },
             |_digest| async move { anyhow::Ok(Box::pin(futures::stream::iter(vec![]))) },
+            || async {},
         )
         .await?;
 
@@ -4168,7 +5191,8 @@ mod tests {
             &BlobNames::sha256(None),
             req,
             None,
-            10, // kept small to simulate a large file download
+            10,
+            &ActiveTransferRegistry::new(), // kept small to simulate a large file download
             |req| {
                 let res = res.clone();
                 let digest1 = digest1.clone();
@@ -4190,6 +5214,7 @@ mod tests {
                     ])))
                 }
             },
+            || async {},
         )
         .await?;
 
@@ -4246,6 +5271,7 @@ mod tests {
             req,
             None,
             100000,
+            &ActiveTransferRegistry::new(),
             |req| {
                 let res = res.clone();
                 let digest1 = digest1.clone();
@@ -4258,6 +5284,7 @@ mod tests {
                 }
             },
             |_digest| async move { anyhow::Ok(Box::pin(futures::stream::iter(vec![]))) },
+            || async {},
         )
         .await?;
 
@@ -4306,6 +5333,7 @@ mod tests {
             req,
             None,
             7,
+            &ActiveTransferRegistry::new(),
             |req| {
                 counter.fetch_add(1, Ordering::Relaxed);
                 let res = BatchReadBlobsResponse {
@@ -4322,6 +5350,7 @@ mod tests {
                 async { Ok(res) }
             },
             |_digest| async move { anyhow::Ok(Box::pin(futures::stream::iter(vec![]))) },
+            || async {},
         )
         .await?;
 
@@ -4370,7 +5399,8 @@ mod tests {
             &BlobNames::sha256(None),
             req,
             None,
-            10, // intentionally small value to keep data in the test blobs small
+            10,
+            &ActiveTransferRegistry::new(), // intentionally small value to keep data in the test blobs small
             |req| {
                 let res = res.clone();
                 let digest1 = digest1.clone();
@@ -4392,6 +5422,7 @@ mod tests {
                     ])))
                 }
             },
+            || async {},
         )
         .await?;
 
@@ -4425,6 +5456,7 @@ mod tests {
             req,
             None,
             100000,
+            &ActiveTransferRegistry::new(),
             |req| {
                 let res = res.clone();
                 async move {
@@ -4433,6 +5465,7 @@ mod tests {
                 }
             },
             |_digest| async move { anyhow::Ok(Box::pin(futures::stream::iter(vec![]))) },
+            || async {},
         )
         .await?;
 
@@ -4469,11 +5502,13 @@ mod tests {
             req,
             None,
             100000,
+            &ActiveTransferRegistry::new(),
             |_req| {
                 let res = res.clone();
                 async move { Ok(res) }
             },
             |_digest| async move { anyhow::Ok(Box::pin(futures::stream::iter(vec![]))) },
+            || async {},
         )
         .await
         {
@@ -4516,6 +5551,7 @@ mod tests {
             req,
             None,
             10,
+            &ActiveTransferRegistry::new(),
             |_req| async { Ok(BatchReadBlobsResponse { responses: vec![] }) },
             |req| {
                 let read_response = read_response.clone();
@@ -4525,6 +5561,7 @@ mod tests {
                     anyhow::Ok(Box::pin(futures::stream::iter(vec![Ok(read_response)])))
                 }
             },
+            || async {},
         )
         .await
         {
@@ -4561,11 +5598,13 @@ mod tests {
             req,
             None,
             100000,
+            &ActiveTransferRegistry::new(),
             |_req| {
                 let res = res.clone();
                 async move { Ok(res) }
             },
             |_digest| async move { anyhow::Ok(Box::pin(futures::stream::iter(vec![]))) },
+            || async {},
         )
         .await
         {
@@ -4612,6 +5651,7 @@ mod tests {
             req,
             None,
             10,
+            &ActiveTransferRegistry::new(),
             |_req| async { Ok(BatchReadBlobsResponse { responses: vec![] }) },
             |req| {
                 let read_response = read_response.clone();
@@ -4621,6 +5661,7 @@ mod tests {
                     anyhow::Ok(Box::pin(futures::stream::iter(vec![Ok(read_response)])))
                 }
             },
+            || async {},
         )
         .await
         {
@@ -4650,6 +5691,7 @@ mod tests {
             req,
             None,
             0,
+            &ActiveTransferRegistry::new(),
             |_req| async { panic!("not called") },
             |req| async move {
                 assert_eq!(
@@ -4658,6 +5700,7 @@ mod tests {
                 );
                 anyhow::Ok(Box::pin(futures::stream::iter(vec![])))
             },
+            || async {},
         )
         .await?;
 
@@ -4780,6 +5823,7 @@ mod tests {
             req,
             None,
             10000,
+            &ActiveTransferRegistry::new(),
             |req| {
                 let res = res.clone();
                 async move {
@@ -4792,10 +5836,101 @@ mod tests {
                 }
             },
             |_digest| async move { anyhow::Ok(Box::pin(futures::stream::iter(vec![]))) },
+            || async {},
         )
         .await?;
 
         assert_eq!(d_resp.inlined_blobs.unwrap()[0].blob, expected);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn test_upload_batch_compressed() -> anyhow::Result<()> {
+        let blob = vec![1u8; DEFAULT_REMOTE_CACHE_COMPRESSION_THRESHOLD + 1];
+        let digest = digest_for_test_data(&blob);
+
+        super::upload_impl(
+            &BlobNames::sha256(None),
+            UploadRequest {
+                inlined_blobs_with_digest: Some(vec![InlinedBlobWithDigest {
+                    blob: blob.clone(),
+                    digest: digest.clone(),
+                    ..Default::default()
+                }]),
+                ..Default::default()
+            },
+            None,
+            Some(Compressor::Zstd),
+            100000,
+            DEFAULT_REMOTE_CACHE_COMPRESSION_THRESHOLD,
+            None,
+            &ActiveTransferRegistry::new(),
+            |req| {
+                let digest = digest.clone();
+                let blob = blob.clone();
+                async move {
+                    assert_eq!(req.requests.len(), 1);
+                    assert_eq!(req.requests[0].compressor, compressor::Value::Zstd as i32);
+                    let decompressed = zstd_decompress_blob(&req.requests[0].data).await?;
+                    assert_eq!(decompressed, blob);
+                    Ok(BatchUpdateBlobsResponse {
+                        responses: vec![batch_update_blobs_response::Response {
+                            digest: Some(tdigest_to(&digest)),
+                            status: Some(Status::default()),
+                        }],
+                    })
+                }
+            },
+            |_req| async { panic!("A Bytestream upload should not be triggered") },
+        )
+        .await?;
+
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn test_upload_batch_compression_respects_threshold() -> anyhow::Result<()> {
+        let blob = vec![1u8; DEFAULT_REMOTE_CACHE_COMPRESSION_THRESHOLD - 1];
+        let digest = digest_for_test_data(&blob);
+
+        super::upload_impl(
+            &BlobNames::sha256(None),
+            UploadRequest {
+                inlined_blobs_with_digest: Some(vec![InlinedBlobWithDigest {
+                    blob: blob.clone(),
+                    digest: digest.clone(),
+                    ..Default::default()
+                }]),
+                ..Default::default()
+            },
+            None,
+            Some(Compressor::Zstd),
+            100000,
+            DEFAULT_REMOTE_CACHE_COMPRESSION_THRESHOLD,
+            None,
+            &ActiveTransferRegistry::new(),
+            |req| {
+                let digest = digest.clone();
+                let blob = blob.clone();
+                async move {
+                    assert_eq!(req.requests.len(), 1);
+                    assert_eq!(
+                        req.requests[0].compressor,
+                        compressor::Value::Identity as i32
+                    );
+                    assert_eq!(req.requests[0].data, blob);
+                    Ok(BatchUpdateBlobsResponse {
+                        responses: vec![batch_update_blobs_response::Response {
+                            digest: Some(tdigest_to(&digest)),
+                            status: Some(Status::default()),
+                        }],
+                    })
+                }
+            },
+            |_req| async { panic!("A Bytestream upload should not be triggered") },
+        )
+        .await?;
+
         Ok(())
     }
 
@@ -5083,6 +6218,26 @@ mod tests {
         Ok(())
     }
 
+    #[test]
+    fn grpc_retry_preserves_transient_transport_recovery() {
+        for kind in [
+            io::ErrorKind::BrokenPipe,
+            io::ErrorKind::ConnectionReset,
+            io::ErrorKind::ConnectionAborted,
+            io::ErrorKind::UnexpectedEof,
+            io::ErrorKind::TimedOut,
+        ] {
+            let err = anyhow::Error::from(io::Error::from(kind)).context("request failed");
+            assert!(is_retryable_grpc_error(&err));
+            assert!(is_broken_connection_error(&err));
+        }
+
+        let err = anyhow::Error::from(tonic::Status::cancelled("request cancelled"));
+        assert!(is_retryable_grpc_error(&err));
+        let err = anyhow::Error::from(io::Error::from(io::ErrorKind::PermissionDenied));
+        assert!(!is_retryable_grpc_error(&err));
+    }
+
     #[tokio::test]
     async fn test_upload_exact() -> anyhow::Result<()> {
         let work = tempfile::tempdir()?;
@@ -5286,12 +6441,15 @@ mod tests {
             ..Default::default()
         };
 
-        upload_impl(
+        super::upload_impl(
             &BlobNames::sha256(Some("instance")),
             req,
             Some(Compressor::Zstd),
-            1,
             None,
+            1,
+            0,
+            None,
+            &ActiveTransferRegistry::new(),
             |_req| async move {
                 panic!("Not called");
             },
@@ -5309,6 +6467,51 @@ mod tests {
         .await?;
 
         Ok(())
+    }
+
+    fn retry_info_tonic_status(code: tonic::Code, retry_delay: Duration) -> tonic::Status {
+        let mut retry_info = Vec::new();
+        RetryInfoDetail {
+            retry_delay: Some(prost_types::Duration {
+                seconds: retry_delay.as_secs() as i64,
+                nanos: retry_delay.subsec_nanos() as i32,
+            }),
+        }
+        .encode(&mut retry_info)
+        .unwrap();
+
+        let mut details = Vec::new();
+        Status {
+            code: tcode_from_grpc_code(code).0,
+            message: "retry later".to_owned(),
+            details: vec![prost_types::Any {
+                type_url: RETRY_INFO_TYPE_URL.to_owned(),
+                value: retry_info,
+            }],
+        }
+        .encode(&mut details)
+        .unwrap();
+
+        tonic::Status::with_details(code, "retry later", details.into())
+    }
+
+    #[tokio::test]
+    async fn retry_grpc_request_retries_retry_info_status() {
+        let attempts = AtomicU16::new(0);
+        retry_grpc_request(1, Duration::from_millis(1), || async {
+            if attempts.fetch_add(1, Ordering::Relaxed) == 0 {
+                Err(anyhow::Error::from(retry_info_tonic_status(
+                    tonic::Code::FailedPrecondition,
+                    Duration::from_millis(1),
+                )))
+            } else {
+                Ok(())
+            }
+        })
+        .await
+        .unwrap();
+
+        assert_eq!(attempts.load(Ordering::Relaxed), 2);
     }
 
     #[test]
@@ -5463,6 +6666,307 @@ mod tests {
         .unwrap_err();
         assert!(format!("{err:#}").contains("ash"), "{err:#}");
     }
+
+    #[tokio::test]
+    async fn test_download_large_inlined_resumes_bystream_after_error() -> anyhow::Result<()> {
+        let blob_data = vec![
+            1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18,
+        ];
+        let digest = &digest_for_test_data(&blob_data);
+
+        let req = DownloadRequest {
+            inlined_digests: Some(vec![digest.clone()]),
+            ..Default::default()
+        };
+
+        let mut opts = test_re_runtime_opts();
+        opts.retries = 1;
+        opts.retry_max_delay_ms = 1;
+        let attempts = AtomicU16::new(0);
+        let reconnects = AtomicU16::new(0);
+        let res = download_impl(
+            &opts,
+            &BlobNames::sha256(None),
+            req,
+            None,
+            10,
+            &ActiveTransferRegistry::new(),
+            |_req| async { Ok(BatchReadBlobsResponse { responses: vec![] }) },
+            |req| {
+                let attempt = attempts.fetch_add(1, Ordering::Relaxed);
+                let digest = digest.clone();
+                let blob_data = blob_data.clone();
+                async move {
+                    assert_eq!(req.resource_name, format!("blobs/{}/18", digest.hash));
+                    let responses = if attempt == 0 {
+                        assert_eq!(req.read_offset, 0);
+                        vec![
+                            Ok(ReadResponse {
+                                data: blob_data[..10].to_vec(),
+                            }),
+                            Err(tonic::Status::unavailable(
+                                "transport error: connection reset",
+                            )),
+                        ]
+                    } else {
+                        assert_eq!(req.read_offset, 10);
+                        vec![Ok(ReadResponse {
+                            data: blob_data[10..].to_vec(),
+                        })]
+                    };
+                    anyhow::Ok(Box::pin(futures::stream::iter(responses)))
+                }
+            },
+            || {
+                reconnects.fetch_add(1, Ordering::Relaxed);
+                async {}
+            },
+        )
+        .await?;
+
+        let inlined_blobs = res.inlined_blobs.unwrap();
+        assert_eq!(inlined_blobs[0].blob, blob_data);
+        assert_eq!(attempts.load(Ordering::Relaxed), 2);
+        assert_eq!(reconnects.load(Ordering::Relaxed), 1);
+
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn test_download_large_named_dedupes_concurrent_bytestream() -> anyhow::Result<()> {
+        let work = tempfile::tempdir()?;
+
+        let path1 = work.path().join("path1");
+        let path1 = path1.to_str().context("tempdir is not utf8")?;
+
+        let path2 = work.path().join("path2");
+        let path2 = path2.to_str().context("tempdir is not utf8")?;
+
+        let blob_data = vec![
+            1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18,
+        ];
+        let blob_data_ref = blob_data.as_slice();
+        let digest = digest_for_test_data(&blob_data);
+        let digest_hash = digest.hash.as_str();
+        let reads = AtomicU16::new(0);
+
+        let req = DownloadRequest {
+            file_digests: Some(vec![
+                NamedDigestWithPermissions {
+                    named_digest: NamedDigest {
+                        name: path1.to_owned(),
+                        digest: digest.clone(),
+                        ..Default::default()
+                    },
+                    ..Default::default()
+                },
+                NamedDigestWithPermissions {
+                    named_digest: NamedDigest {
+                        name: path2.to_owned(),
+                        digest: digest.clone(),
+                        ..Default::default()
+                    },
+                    ..Default::default()
+                },
+            ]),
+            ..Default::default()
+        };
+
+        download_impl(
+            &test_re_runtime_opts(),
+            &BlobNames::sha256(None),
+            req,
+            None,
+            10,
+            &ActiveTransferRegistry::new(),
+            |_req| async { Ok(BatchReadBlobsResponse { responses: vec![] }) },
+            |req| {
+                reads.fetch_add(1, Ordering::Relaxed);
+                async move {
+                    tokio::task::yield_now().await;
+                    assert_eq!(req.resource_name, format!("blobs/{digest_hash}/18"));
+                    anyhow::Ok(Box::pin(futures::stream::iter(vec![Ok(ReadResponse {
+                        data: blob_data_ref.to_vec(),
+                    })])))
+                }
+            },
+            || async {},
+        )
+        .await?;
+
+        assert_eq!(tokio::fs::read(&path1).await?, blob_data);
+        assert_eq!(tokio::fs::read(&path2).await?, blob_data);
+        assert_eq!(reads.load(Ordering::Relaxed), 1);
+
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn test_download_large_inlined_dedupes_concurrent_bytestream() -> anyhow::Result<()> {
+        let blob_data = vec![
+            1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18,
+        ];
+        let blob_data_ref = blob_data.as_slice();
+        let digest = digest_for_test_data(&blob_data);
+        let digest_hash = digest.hash.as_str();
+        let reads = AtomicU16::new(0);
+        let active_downloads = ActiveTransferRegistry::new();
+        let opts = test_re_runtime_opts();
+
+        let names = BlobNames::sha256(None);
+        let download = || {
+            download_impl(
+                &opts,
+                &names,
+                DownloadRequest {
+                    inlined_digests: Some(vec![digest.clone()]),
+                    ..Default::default()
+                },
+                None,
+                10,
+                &active_downloads,
+                |_req| async { Ok(BatchReadBlobsResponse { responses: vec![] }) },
+                |req| {
+                    reads.fetch_add(1, Ordering::Relaxed);
+                    async move {
+                        tokio::task::yield_now().await;
+                        assert_eq!(req.resource_name, format!("blobs/{digest_hash}/18"));
+                        anyhow::Ok(Box::pin(futures::stream::iter(vec![Ok(ReadResponse {
+                            data: blob_data_ref.to_vec(),
+                        })])))
+                    }
+                },
+                || async {},
+            )
+        };
+
+        let (res1, res2) = tokio::try_join!(download(), download())?;
+
+        assert_eq!(res1.inlined_blobs.unwrap()[0].blob, blob_data);
+        assert_eq!(res2.inlined_blobs.unwrap()[0].blob, blob_data);
+        assert_eq!(reads.load(Ordering::Relaxed), 1);
+
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn test_upload_large_named_dedupes_concurrent_bytestream() -> anyhow::Result<()> {
+        let blob_data = vec![
+            1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18,
+        ];
+        let blob_data_ref = blob_data.as_slice();
+        let digest = digest_for_test_data(&blob_data);
+        let writes = AtomicU16::new(0);
+
+        let work = tempfile::tempdir()?;
+        let path1 = work.path().join("path1");
+        let path1 = path1.to_str().context("tempdir is not utf8")?;
+        tokio::fs::write(path1, &blob_data).await?;
+
+        let path2 = work.path().join("path2");
+        let path2 = path2.to_str().context("tempdir is not utf8")?;
+        tokio::fs::write(path2, &blob_data).await?;
+
+        let req = UploadRequest {
+            files_with_digest: Some(vec![
+                NamedDigest {
+                    name: path1.to_owned(),
+                    digest: digest.clone(),
+                    ..Default::default()
+                },
+                NamedDigest {
+                    name: path2.to_owned(),
+                    digest: digest.clone(),
+                    ..Default::default()
+                },
+            ]),
+            ..Default::default()
+        };
+
+        upload_impl(
+            &BlobNames::sha256(None),
+            req,
+            None,
+            10,
+            None,
+            |_req| async { panic!("A BatchUpdateBlobs upload should not be triggered") },
+            |write_reqs| {
+                writes.fetch_add(1, Ordering::Relaxed);
+                async move {
+                    tokio::task::yield_now().await;
+                    let write_reqs: Vec<_> = write_reqs.collect().await;
+                    let uploaded = write_reqs
+                        .iter()
+                        .flat_map(|req| req.data.iter().copied())
+                        .collect::<Vec<_>>();
+                    assert_eq!(uploaded.as_slice(), blob_data_ref);
+                    anyhow::Ok(WriteResponse {
+                        committed_size: blob_data_ref.len() as i64,
+                    })
+                }
+            },
+        )
+        .await?;
+
+        assert_eq!(writes.load(Ordering::Relaxed), 1);
+
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn test_upload_large_inlined_dedupes_concurrent_bytestream() -> anyhow::Result<()> {
+        let blob_data = vec![
+            1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18,
+        ];
+        let blob_data_ref = blob_data.as_slice();
+        let digest = digest_for_test_data(&blob_data);
+        let writes = AtomicU16::new(0);
+
+        let req = UploadRequest {
+            inlined_blobs_with_digest: Some(vec![
+                InlinedBlobWithDigest {
+                    blob: blob_data.clone(),
+                    digest: digest.clone(),
+                    ..Default::default()
+                },
+                InlinedBlobWithDigest {
+                    blob: blob_data.clone(),
+                    digest: digest.clone(),
+                    ..Default::default()
+                },
+            ]),
+            ..Default::default()
+        };
+
+        upload_impl(
+            &BlobNames::sha256(None),
+            req,
+            None,
+            10,
+            None,
+            |_req| async { panic!("A BatchUpdateBlobs upload should not be triggered") },
+            |write_reqs| {
+                writes.fetch_add(1, Ordering::Relaxed);
+                async move {
+                    tokio::task::yield_now().await;
+                    let write_reqs: Vec<_> = write_reqs.collect().await;
+                    let uploaded = write_reqs
+                        .iter()
+                        .flat_map(|req| req.data.iter().copied())
+                        .collect::<Vec<_>>();
+                    assert_eq!(uploaded.as_slice(), blob_data_ref);
+                    anyhow::Ok(WriteResponse {
+                        committed_size: blob_data_ref.len() as i64,
+                    })
+                }
+            },
+        )
+        .await?;
+
+        assert_eq!(writes.load(Ordering::Relaxed), 1);
+
+        Ok(())
+    }
 }
 
 #[tokio::test]
@@ -5488,8 +6992,11 @@ async fn test_upload_compressed() -> anyhow::Result<()> {
         &BlobNames::sha256(Some("instance")),
         req,
         Some(Compressor::Zstd),
-        1,
         None,
+        1,
+        DEFAULT_REMOTE_CACHE_COMPRESSION_THRESHOLD,
+        None,
+        &ActiveTransferRegistry::new(),
         |_req| async move {
             panic!("Not called");
         },
@@ -5522,7 +7029,6 @@ async fn test_download_compressed() -> anyhow::Result<()> {
         .read_to_end(&mut compressed_data)
         .await
         .unwrap();
-    let compressed_data_ref = &compressed_data;
 
     let d_resp = download_impl(
         &tests::test_re_runtime_opts(),
@@ -5538,14 +7044,19 @@ async fn test_download_compressed() -> anyhow::Result<()> {
         },
         Some(Compressor::Zstd),
         10,
+        &ActiveTransferRegistry::new(),
         |_req| async { panic!("not called") },
-        |_req| async move {
-            Ok(Box::pin(futures::stream::iter(
-                compressed_data_ref
+        |_req| {
+            let compressed_data = compressed_data.clone();
+            async move {
+                let responses = compressed_data
                     .chunks(10)
-                    .map(|d| Result::Ok(ReadResponse { data: d.to_vec() })),
-            )))
+                    .map(|d| Result::Ok(ReadResponse { data: d.to_vec() }))
+                    .collect::<Vec<_>>();
+                Ok(Box::pin(futures::stream::iter(responses)))
+            }
         },
+        || async {},
     )
     .await?;
 
