@@ -540,6 +540,10 @@ pub struct Buck2OssReConfiguration {
     pub find_missing_blobs_batch_size: Option<usize>,
     /// Time that digests are assumed to live in CAS after being touched.
     pub cas_ttl_secs: Option<i64>,
+    /// Whether to chunk large remote-cache blobs using FastCDC 2020 and SpliceBlob.
+    pub remote_cache_chunking: bool,
+    /// Optional local directory used to cache FastCDC chunk blobs.
+    pub remote_cache_chunk_cache_dir: Option<String>,
     /// Interval in seconds for HTTP/2 ping frames to detect stale connections.
     pub grpc_keepalive_time_secs: Option<u64>,
     /// Timeout in seconds for receiving HTTP/2 ping acknowledgement.
@@ -682,6 +686,16 @@ impl Buck2OssReConfiguration {
             cas_ttl_secs: legacy_config.parse(BuckconfigKeyRef {
                 section: BUCK2_RE_CLIENT_CFG_SECTION,
                 property: "cas_ttl_secs",
+            })?,
+            remote_cache_chunking: legacy_config
+                .parse(BuckconfigKeyRef {
+                    section: BUCK2_RE_CLIENT_CFG_SECTION,
+                    property: "remote_cache_chunking",
+                })?
+                .unwrap_or(false),
+            remote_cache_chunk_cache_dir: legacy_config.parse(BuckconfigKeyRef {
+                section: BUCK2_RE_CLIENT_CFG_SECTION,
+                property: "remote_cache_chunk_cache_dir",
             })?,
             grpc_keepalive_time_secs: legacy_config.parse(BuckconfigKeyRef {
                 section: BUCK2_RE_CLIENT_CFG_SECTION,
